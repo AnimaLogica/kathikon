@@ -9,7 +9,7 @@
 
 A job is a durable obligation. It ends completed, retried, cancelled or discarded, and is not silently lost.
 
-Kathikon stores jobs in **Mnesia** by default and runs them on **OTP** supervisors. It needs no PostgreSQL, Redis or message broker. If you already run PostgreSQL, the optional [Ecto backend](docs/guides/ecto-backend.md) stores jobs there instead, so several nodes and scripts share one queue.
+Kathikon stores jobs in **Mnesia** by default and runs them on **OTP** supervisors. It needs no PostgreSQL, Redis or message broker. If you already run PostgreSQL or MySQL, the optional [Ecto backend](docs/guides/ecto-backend.md) stores jobs there instead, so several nodes and scripts share one queue. SQLite works too, for a single node.
 
 ## Features
 
@@ -42,7 +42,7 @@ Kathikon stores jobs in **Mnesia** by default and runs them on **OTP** superviso
 
 17. **Pruner.** Deletes `completed`, `cancelled` and `discarded` jobs after `retention_period`, with their history and uniqueness entry. `dead` jobs stay until you discard them.
 18. **Storage behaviour.** Mnesia is the default. Optional callbacks cover bulk writes (`insert_jobs/2`), unique inserts (`insert_unique/2`), paginated listing (`list_jobs_page/1`), batches and schedules.
-19. **Ecto backend (v0.6.0).** `Kathikon.Storage.Ecto` stores jobs in PostgreSQL through your repo. Claims use `FOR UPDATE SKIP LOCKED`, uniqueness uses a fingerprint column and an advisory lock, and a job enqueued from `mix run` or `eval` is picked up by the running app.
+19. **Ecto backend (v0.6.0).** `Kathikon.Storage.Ecto` stores jobs in PostgreSQL, MySQL 8 or SQLite through your repo. Claims use `FOR UPDATE SKIP LOCKED` (SQLite uses one writer), uniqueness uses a fingerprint column and a per-fingerprint lock, and a job enqueued from `mix run` or `eval` is picked up by the running app.
 
 ### Operations and observability
 
@@ -64,8 +64,8 @@ Kathikon stores jobs in **Mnesia** by default and runs them on **OTP** superviso
 
 **v0.6.0 - Ecto storage backend**
 
-- `Kathikon.Storage.Ecto` stores jobs in PostgreSQL through your Ecto repo; Mnesia stays the default
-- Claims use `FOR UPDATE SKIP LOCKED`, so several nodes can share a queue; uniqueness uses a fingerprint column and a per-fingerprint advisory lock
+- `Kathikon.Storage.Ecto` stores jobs in PostgreSQL 14+, MySQL 8 or SQLite 3.35+ through your Ecto repo; Mnesia stays the default
+- On PostgreSQL and MySQL claims use `FOR UPDATE SKIP LOCKED`, so several nodes can share a queue; SQLite is for one node. Uniqueness uses a fingerprint column and a per-fingerprint lock
 - A migration module you call from your own migration, plus `autostart: false` and `{Kathikon, []}` to start after the repo
 - `dispatch: false` lets a script enqueue without running jobs
 - One storage contract test suite runs against both backends
@@ -281,7 +281,7 @@ See [Management API](docs/management_api.md) and `Kathikon.Dashboard` docs.
 | v0.3.0 | LiveDashboard page for a Phoenix app (done) |
 | v0.4.0 | Bulk job submission, chunked insert (done) |
 | v0.5.0 | Job uniqueness with `criteria:` functions (done) |
-| v0.6.0 | Ecto storage backend (PostgreSQL) (done) |
+| v0.6.0 | Ecto storage backend (PostgreSQL, MySQL, SQLite) (done) |
 | v0.7.0 | Distributed coordination: leases, lifeline, worker ownership |
 | later | Workflows/DAGs, MongoDB, SQS, dynamic queues, rate limits, stable API |
 
@@ -297,7 +297,7 @@ open doc/index.html
 - **[Documentation index](docs/documentation.md)**: guides and module reference
 - [CHANGELOG](CHANGELOG.md): release history
 - [Quick start](docs/guides/quick-start.md)
-- [Ecto backend (PostgreSQL)](docs/guides/ecto-backend.md)
+- [Ecto backend (PostgreSQL, MySQL, SQLite)](docs/guides/ecto-backend.md)
 - [LiveDashboard in a Phoenix app](docs/guides/live-dashboard.md)
 - [Deploying](docs/guides/deploying.md) - Mnesia directory, node names, backups
 - [Module reference](docs/reference/modules.md)

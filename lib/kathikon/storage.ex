@@ -18,7 +18,7 @@ defmodule Kathikon.Storage do
   Two backends ship with Kathikon:
 
     * `Kathikon.Storage.Mnesia`, the default. Node-local, needs no setup.
-    * `Kathikon.Storage.Ecto`, for PostgreSQL. Shared by every node that reaches the database.
+    * `Kathikon.Storage.Ecto`, for PostgreSQL, MySQL and SQLite. Shared by every node that reaches the database.
 
   Select one with:
 

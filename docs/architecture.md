@@ -16,6 +16,6 @@ Before the tree starts, `Kathikon.Storage.setup/0` prepares the storage backend.
 
 Scheduling adapters (`Kathikon.Scheduler.BuiltIn` and the optional `Kathikon.Scheduler.Quantum`) insert durable jobs. They never run workers.
 
-Storage is the `Kathikon.Storage` behaviour. The default backend is `Kathikon.Storage.Mnesia`. `Kathikon.Storage.Ecto` stores jobs in PostgreSQL. See [Storage](storage.md).
+Storage is the `Kathikon.Storage` behaviour. The default backend is `Kathikon.Storage.Mnesia`. `Kathikon.Storage.Ecto` stores jobs in PostgreSQL, MySQL or SQLite. See [Storage](storage.md).
 
 `docs/v0_2_0_architecture_review.md` is the analysis behind the move from v0.1.0 to v0.2.0. It is kept for history and is not part of the published guides.

@@ -3,8 +3,8 @@ defmodule Kathikon.UniquenessTest do
 
   import ExUnit.CaptureLog
 
-  alias Kathikon.{Config, Job, Scheduler, Storage, TestSupport, Unique}
-  alias Kathikon.Test.{BackendWithoutInsertJobs, BackendWithoutUnique}
+  alias Kathikon.{Job, Scheduler, Storage, TestSupport, Unique}
+  alias Kathikon.Test.{BackendWithoutInsertJobs, BackendWithoutUnique, EctoSupport}
 
   # The setup pins retention to one day; this is one second past it.
   @retention_ms :timer.hours(24)
@@ -1316,7 +1316,7 @@ defmodule Kathikon.UniquenessTest do
 
   defp ecto_fingerprint_count(job_id) do
     sql = "SELECT count(unique_fingerprint) FROM kathikon_jobs WHERE id = $1"
-    %{rows: [[count]]} = Config.repo!().query!(sql, [job_id])
+    %{rows: [[count]]} = EctoSupport.query!(sql, [job_id])
     count
   end
 end

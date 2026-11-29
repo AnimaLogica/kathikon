@@ -52,6 +52,8 @@ defmodule Kathikon.MixProject do
       {:phoenix_live_dashboard, "~> 0.8", optional: true},
       {:ecto_sql, "~> 3.12", optional: true},
       {:postgrex, "~> 0.19", optional: true},
+      {:myxql, "~> 0.8", optional: true},
+      {:ecto_sqlite3, "~> 0.17", optional: true},
       {:jason, "~> 1.4", only: [:dev, :test]},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:ex_slop, "~> 0.4", only: [:dev, :test], runtime: false},
@@ -65,7 +67,7 @@ defmodule Kathikon.MixProject do
 
   defp dialyzer do
     [
-      plt_add_apps: [:mnesia, :mix, :ecto, :ecto_sql, :postgrex],
+      plt_add_apps: [:mnesia, :mix, :ecto, :ecto_sql, :postgrex, :myxql, :ecto_sqlite3, :exqlite],
       flags: [:unmatched_returns, :error_handling, :underspecs]
     ]
   end

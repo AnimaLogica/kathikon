@@ -2,7 +2,7 @@ defmodule Kathikon do
   @moduledoc """
   A durable job queue for the BEAM.
 
-  Kathikon stores jobs in a database (Mnesia by default, PostgreSQL through
+  Kathikon stores jobs in a database (Mnesia by default, PostgreSQL, MySQL or SQLite through
   `Kathikon.Storage.Ecto`), runs them on the node that claims them, and records
   every state change in a history. This module is the public API: enqueue
   (`insert/3`, `insert_many/2`, `schedule/3`), inspect (`fetch/1`, `status/1`,

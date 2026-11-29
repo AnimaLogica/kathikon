@@ -9,29 +9,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `Kathikon.Storage.Ecto`: a PostgreSQL storage backend that runs through your app's Ecto repo. Select it with `config :kathikon, storage_backend: Kathikon.Storage.Ecto, repo: MyApp.Repo`. Mnesia stays the default.
-- `Kathikon.Storage.Ecto.Migration.up/0` and `down/0` create and drop `kathikon_jobs`, `kathikon_history`, `kathikon_batches` and `kathikon_schedules`. Call them from a migration in your own app.
+- `Kathikon.Storage.Ecto`: a SQL storage backend that runs through your app's Ecto repo, for PostgreSQL 14 or newer, MySQL 8.0.1 or newer and SQLite 3.35 or newer. Select it with `config :kathikon, storage_backend: Kathikon.Storage.Ecto, repo: MyApp.Repo`. Mnesia stays the default. The backend picks its SQL from `repo.__adapter__()` and `setup/0` raises for any other adapter, for MariaDB and for a server below the minimum version.
+- MySQL: key columns are `varchar` with the `utf8mb4_bin` collation and payloads are `longblob`. Unique inserts lock one of the 256 rows of a new `kathikon_locks` table, because MySQL has no advisory lock that ends with the transaction. Claims run one `SKIP LOCKED` select per state with the claim index pinned (`FORCE INDEX`), and every Kathikon transaction runs at `READ COMMITTED` and is retried up to three times after a deadlock or lock wait timeout.
+- SQLite: for one node. Every transaction starts with `BEGIN IMMEDIATE`, so writers queue and no row locks are needed. History events are ordered by `rowid`.
+- `Kathikon.Storage.Ecto.Migration.up/0` and `down/0` create and drop `kathikon_jobs`, `kathikon_history`, `kathikon_batches` and `kathikon_schedules`, and `kathikon_locks` on MySQL. Call them from a migration in your own app.
 - Queryable columns (`queue`, `state`, `priority`, `available_at`, `scheduled_at`, `inserted_at`, `finished_at`, `batch_id`, `parent_job_id`, `unique_fingerprint`) plus a `payload` column that holds the full `%Kathikon.Job{}` as an Erlang term, so atoms and tuples in args survive unchanged.
-- Dispatchers claim jobs with `FOR UPDATE SKIP LOCKED`, so several nodes can share a queue and never claim the same job.
-- Uniqueness uses the `unique_fingerprint` column and a transaction-scoped advisory lock per fingerprint. Deleting a job frees its fingerprint. `clear_unique_index/1` sets the fingerprint to `NULL` on `:failed` and `:dead` jobs that gave up before `now - retention_period`, and a unique insert does the same for its own key, so an old failure stops blocking a matching insert as on Mnesia. The job row is kept. `finished_at` of a failed or dead job is its failure time.
-- `insert_jobs/2` writes each chunk with one multi-row `INSERT ... ON CONFLICT DO NOTHING`, in statements of at most 2,000 rows. Chunks with uniqueness take a per-job path, with locks taken in sorted order so overlapping chunks cannot deadlock.
+- On PostgreSQL and MySQL, dispatchers claim jobs with `FOR UPDATE SKIP LOCKED`, so several nodes can share a queue and never claim the same job.
+- Uniqueness uses the `unique_fingerprint` column and a transaction-scoped lock per fingerprint (an advisory lock on PostgreSQL, a `kathikon_locks` row on MySQL, the single writer on SQLite). Deleting a job frees its fingerprint. `clear_unique_index/1` sets the fingerprint to `NULL` on `:failed` and `:dead` jobs that gave up before `now - retention_period`, and a unique insert does the same for its own key, so an old failure stops blocking a matching insert as on Mnesia. The job row is kept. `finished_at` of a failed or dead job is its failure time.
+- `insert_jobs/2` writes each chunk with multi-row inserts that skip existing ids (`INSERT ... ON CONFLICT DO NOTHING`, or an id lookup first on MySQL), in statements of at most 2,000 rows. Chunks with uniqueness take a per-job path, with locks taken in sorted order so overlapping chunks cannot deadlock.
 - `Kathikon.child_spec/1`, and `config :kathikon, autostart: false`. The `:kathikon` application then starts nothing, and you add `Kathikon` to your supervision tree after the repo.
 - `config :kathikon, dispatch: false` stops a node from starting dispatchers, including the one `Kathikon.insert/3` starts on demand. Use it for scripts that only enqueue.
 - Optional storage callbacks for batches (`write_batch/1`, `fetch_batch/1`, `list_batches/0`, `open_batch/2`, `close_batch/1`, `start_batch/3`, `record_batch_appended/2`, `record_batch_child_finished/1`) and schedules (`write_schedule/1`, `fetch_schedule/1`, `delete_schedule/1`, `list_schedules/0`). Mnesia implements them with the same behaviour as before.
 - The `Kathikon.Storage` facade gained matching `list_batches`, `write_schedule`, `fetch_schedule`, `delete_schedule` and `list_schedules` functions.
-- A shared storage contract suite (`Kathikon.StorageContract`) that runs the same 56 tests against Mnesia and Ecto. `KATHIKON_TEST_STORAGE=ecto mix test` runs the whole suite on Postgres.
-- CI runs Postgres 16 for the test and coverage jobs, and the whole suite on the Ecto backend against Postgres 14 and 16.
+- A shared storage contract suite (`Kathikon.StorageContract`) that runs the same 56 tests against Mnesia and Ecto. `KATHIKON_TEST_STORAGE=ecto mix test` runs the whole suite on the Ecto backend, and `KATHIKON_TEST_ADAPTER=postgres|mysql|sqlite` picks the database.
+- CI runs Postgres 16 for the test and coverage jobs, and the whole suite on the Ecto backend against PostgreSQL 14 and 16, MySQL 8.0 and 8.4, and SQLite.
 
 ### Changed
 
 - `Kathikon.Scheduler.BuiltIn` reads and writes schedules through the `Kathikon.Storage` facade instead of calling `Kathikon.Storage.Mnesia` directly.
-- `ecto_sql` and `postgrex` are optional dependencies. Your app adds them when it uses the Ecto backend. Apps on Mnesia need nothing new.
+- `ecto_sql` and the drivers `postgrex`, `myxql` and `ecto_sqlite3` are optional dependencies. Your app adds `ecto_sql` and the driver of its database when it uses the Ecto backend. Apps on Mnesia need nothing new.
 
 ### Known limitations
 
 - Jobs a node has claimed stay `running` if the node dies before it finishes them. Leases and a lifeline that recovers them are planned for v0.7.0.
 - Job args are stored as an Erlang term, so they cannot be queried in SQL or read from another language.
 - Pausing a queue applies to the node you pause it on, not the cluster.
+- SQLite supports one node and one writer at a time. MariaDB and other Ecto adapters are not supported.
 - Not included: Oban.Web parity, Oban's plugin ecosystem, and Oban migration tooling.
 
 ### Documentation

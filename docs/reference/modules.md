@@ -49,8 +49,8 @@ A map of the public modules in Kathikon v0.6.0. Each module's page in the API re
 | `Kathikon.Storage` | Implement a backend, or read the contract the facade calls. |
 | `Kathikon.Storage.Mnesia` | The default backend. |
 | `Kathikon.Storage.Mnesia.Context` | The transaction boundary of the Mnesia backend. |
-| `Kathikon.Storage.Ecto` | The PostgreSQL backend. |
-| `Kathikon.Storage.Ecto.Migration` | Create and drop the PostgreSQL tables from a migration. |
+| `Kathikon.Storage.Ecto` | The SQL backend, for PostgreSQL, MySQL and SQLite. |
+| `Kathikon.Storage.Ecto.Migration` | Create and drop the tables from a migration. |
 
 ## Operations
 

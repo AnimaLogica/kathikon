@@ -13,7 +13,7 @@ def deps do
 end
 ```
 
-Kathikon starts with your application. It sets up the Mnesia tables, then starts the scheduler, the pruner and a dispatcher for each configured queue. To store jobs in PostgreSQL instead, see the [Ecto backend guide](ecto-backend.md).
+Kathikon starts with your application. It sets up the Mnesia tables, then starts the scheduler, the pruner and a dispatcher for each configured queue. To store jobs in PostgreSQL, MySQL or SQLite instead, see the [Ecto backend guide](ecto-backend.md).
 
 ## 2. Configure queues
 
@@ -86,4 +86,4 @@ Open the [interactive demo](../../livebooks/kathikon_demo.livemd) for examples o
 - [Queues and concurrency](queues-and-concurrency.md): route work to dedicated queues
 - [Scheduling](scheduling.md): delay a job with `schedule_in` or `schedule_at`
 - [Retries and errors](retries-and-errors.md)
-- [Ecto backend](ecto-backend.md): store jobs in PostgreSQL
+- [Ecto backend](ecto-backend.md): store jobs in PostgreSQL, MySQL or SQLite

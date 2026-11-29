@@ -42,7 +42,7 @@ config :kathikon,
 | `:insert_many_chunk_size` | `500` | Jobs per `insert_many/2` storage transaction |
 | `:timezone` | `"Etc/UTC"` | IANA zone for cron and naive `schedule_at` |
 | `:mnesia_copies` | `:auto` | Mnesia table storage: `:ram`, `:disc` or `:auto` |
-| `:storage_backend` | `Kathikon.Storage.Mnesia` | Storage behaviour implementation (`Kathikon.Storage.Ecto` for PostgreSQL) |
+| `:storage_backend` | `Kathikon.Storage.Mnesia` | Storage behaviour implementation (`Kathikon.Storage.Ecto` for PostgreSQL, MySQL or SQLite) |
 | `:repo` | none | Ecto repo used by `Kathikon.Storage.Ecto` |
 | `:autostart` | `true` | Start Kathikon with the `:kathikon` application. Set `false` and add `Kathikon` to your supervision tree after the repo |
 | `:dispatch` | `true` | Run queue dispatchers on this node. Set `false` for scripts that only enqueue |

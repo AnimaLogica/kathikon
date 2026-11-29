@@ -51,7 +51,7 @@ config :kathikon,
   queues: [thumbnails: [concurrency: 2]]
 ```
 
-Concurrency is per node. Two nodes that share a PostgreSQL backend can each run `concurrency` jobs of the same queue.
+Concurrency is per node. Two nodes that share a PostgreSQL or MySQL backend can each run `concurrency` jobs of the same queue.
 
 ## Claim order
 
@@ -78,7 +78,7 @@ A paused queue claims no new jobs. Running jobs finish, and inserts still work. 
 
 ## Nodes that only enqueue
 
-With `config :kathikon, dispatch: false` a node starts no dispatchers. It can insert jobs but never claims them. Use it for scripts and web nodes that share a PostgreSQL backend with worker nodes. See the [Ecto backend guide](ecto-backend.md).
+With `config :kathikon, dispatch: false` a node starts no dispatchers. It can insert jobs but never claims them. Use it for scripts and web nodes that share a PostgreSQL or MySQL backend with worker nodes. See the [Ecto backend guide](ecto-backend.md).
 
 ## Isolation between queues
 

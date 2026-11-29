@@ -23,28 +23,19 @@ defmodule Kathikon.Doctests.StorageEctoMigrationTest do
   @moduletag :ecto
   @moduletag :ecto_isolated
 
-  alias Ecto.Adapters.SQL
-  alias Kathikon.Test.EctoMigration
+  alias Kathikon.Test.{EctoMigration, EctoSupport}
 
   @tables ~w(kathikon_jobs kathikon_history kathikon_batches kathikon_schedules)
 
   defp migrate(module, version, direction) do
-    Ecto.Migrator.run(Kathikon.TestRepo, [{version, module}], direction,
+    Ecto.Migrator.run(EctoSupport.repo(), [{version, module}], direction,
       all: true,
       log: false
     )
   end
 
   defp existing_tables do
-    %{rows: rows} =
-      SQL.query!(
-        Kathikon.TestRepo,
-        "SELECT table_name FROM information_schema.tables " <>
-          "WHERE table_schema = current_schema() AND table_name = ANY($1)",
-        [@tables]
-      )
-
-    rows |> List.flatten() |> Enum.sort()
+    @tables |> Enum.filter(&EctoSupport.table_exists?/1) |> Enum.sort()
   end
 
   defp doc_example do
@@ -80,7 +71,7 @@ defmodule Kathikon.Doctests.StorageEctoMigrationTest do
     # Tables normally come from the test suite's own migration; swap them out for the
     # documented one, then put the suite's migration back.
     on_exit(fn ->
-      Ecto.Migrator.run(Kathikon.TestRepo, [{1, EctoMigration}], :up, all: true, log: false)
+      Ecto.Migrator.run(EctoSupport.repo(), [{1, EctoMigration}], :up, all: true, log: false)
       :code.purge(module)
       :code.delete(module)
     end)

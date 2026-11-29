@@ -1,6 +1,6 @@
 # Storage and embedding
 
-Kathikon keeps jobs in Mnesia by default, through `Kathikon.Storage` and `Kathikon.Storage.Mnesia`. For a shared PostgreSQL database, use `Kathikon.Storage.Ecto`. That backend needs a running repo, so you set `autostart: false` and start Kathikon yourself after the repo. See the [Ecto backend guide](ecto-backend.md).
+Kathikon keeps jobs in Mnesia by default, through `Kathikon.Storage` and `Kathikon.Storage.Mnesia`. For a shared PostgreSQL or MySQL database (or SQLite on one node), use `Kathikon.Storage.Ecto`. That backend needs a running repo, so you set `autostart: false` and start Kathikon yourself after the repo. See the [Ecto backend guide](ecto-backend.md).
 
 ## Automatic startup
 
@@ -102,6 +102,6 @@ Queue configuration lives in `config :kathikon, queues:` (`Kathikon.Config`), no
 
 ## Related
 
-- [Ecto backend](ecto-backend.md): PostgreSQL setup, migration and enqueueing from scripts
+- [Ecto backend](ecto-backend.md): database setup, migration and enqueueing from scripts
 - [Configuration](configuration.md): `mnesia_copies`, `storage_backend`, `repo`, `autostart` and `dispatch`
 - `Kathikon.Storage`

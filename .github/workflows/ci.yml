@@ -141,6 +141,94 @@ jobs:
       - name: Run the whole suite on the Ecto backend
         run: mix test --trace --exclude async_timing
 
+  test-ecto-mysql:
+    name: Test on Ecto (MySQL ${{ matrix.mysql }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mysql: ["8.0", "8.4"]
+    env:
+      MIX_ENV: test
+      KATHIKON_TEST_STORAGE: ecto
+      KATHIKON_TEST_ADAPTER: mysql
+    services:
+      mysql:
+        image: mysql:${{ matrix.mysql }}
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          elixir-version: ${{ env.ELIXIR_VERSION }}
+          otp-version: ${{ env.OTP_VERSION }}
+      - uses: actions/cache@v4
+        with:
+          path: |
+            deps
+            _build
+          key: ${{ runner.os }}-mix-ecto-${{ env.ELIXIR_VERSION }}-${{ env.OTP_VERSION }}-${{ hashFiles('mix.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-mix-
+      - name: Install dependencies
+        run: mix deps.get
+      - name: Compile
+        run: mix compile --warnings-as-errors
+      - name: Start epmd
+        run: epmd -daemon
+      - name: Run the whole suite on the Ecto backend
+        run: mix test --trace --exclude async_timing
+      # The Mnesia tests run in the PostgreSQL job. These files are the ones that use the
+      # database, and `--only ecto` would drop the per-database excludes.
+      - name: Run the Ecto tests and the storage contract (default backend)
+        env:
+          KATHIKON_TEST_STORAGE: ""
+        run: mix test test/doctests/storage_ecto_test.exs test/kathikon/storage_contract_ecto_test.exs test/kathikon/storage_ecto_dialect_test.exs test/kathikon/storage_ecto_mysql_test.exs test/kathikon/storage_ecto_test.exs test/kathikon/uniqueness_test.exs --exclude async_timing
+
+  test-ecto-sqlite:
+    name: Test on Ecto (SQLite)
+    runs-on: ubuntu-latest
+    env:
+      MIX_ENV: test
+      KATHIKON_TEST_STORAGE: ecto
+      KATHIKON_TEST_ADAPTER: sqlite
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          elixir-version: ${{ env.ELIXIR_VERSION }}
+          otp-version: ${{ env.OTP_VERSION }}
+      - uses: actions/cache@v4
+        with:
+          path: |
+            deps
+            _build
+          key: ${{ runner.os }}-mix-ecto-${{ env.ELIXIR_VERSION }}-${{ env.OTP_VERSION }}-${{ hashFiles('mix.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-mix-
+      - name: Install dependencies
+        run: mix deps.get
+      - name: Compile
+        run: mix compile --warnings-as-errors
+      - name: Start epmd
+        run: epmd -daemon
+      - name: Run the whole suite on the Ecto backend
+        run: mix test --trace --exclude async_timing
+      # The Mnesia tests run in the PostgreSQL job. These files are the ones that use the
+      # database, and `--only ecto` would drop the per-database excludes.
+      - name: Run the Ecto tests and the storage contract (default backend)
+        env:
+          KATHIKON_TEST_STORAGE: ""
+        run: mix test test/doctests/storage_ecto_test.exs test/kathikon/storage_contract_ecto_test.exs test/kathikon/storage_ecto_dialect_test.exs test/kathikon/storage_ecto_mysql_test.exs test/kathikon/storage_ecto_test.exs test/kathikon/uniqueness_test.exs --exclude async_timing
+
   coverage:
     name: Coverage
     runs-on: ubuntu-latest

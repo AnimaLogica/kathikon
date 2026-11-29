@@ -3,7 +3,7 @@ defmodule Kathikon.Storage.EctoTest do
 
   alias Kathikon.{Config, Job, Storage, Unique}
   alias Kathikon.Storage.Ecto, as: EctoStorage
-  alias Kathikon.TestRepo
+  alias Kathikon.Test.EctoSupport
   alias Kathikon.Workers.SuccessWorker
 
   @moduletag :ecto
@@ -36,8 +36,8 @@ defmodule Kathikon.Storage.EctoTest do
     end
 
     test "repo!/0 returns the configured repo" do
-      assert Config.repo!() == TestRepo
-      assert Config.repo() == TestRepo
+      assert Config.repo!() == EctoSupport.repo()
+      assert Config.repo() == EctoSupport.repo()
     end
 
     test "autostart? is on unless disabled" do
@@ -64,13 +64,13 @@ defmodule Kathikon.Storage.EctoTest do
 
   describe "setup" do
     test "reports missing tables with the migration to run" do
-      TestRepo.query!("ALTER TABLE kathikon_jobs RENAME TO kathikon_jobs_hidden")
+      EctoSupport.query!("ALTER TABLE kathikon_jobs RENAME TO kathikon_jobs_hidden")
 
       try do
         error = assert_raise RuntimeError, fn -> EctoStorage.setup() end
         assert error.message =~ "Kathikon.Storage.Ecto.Migration.up/0"
       after
-        TestRepo.query!("ALTER TABLE kathikon_jobs_hidden RENAME TO kathikon_jobs")
+        EctoSupport.query!("ALTER TABLE kathikon_jobs_hidden RENAME TO kathikon_jobs")
       end
     end
 
@@ -96,7 +96,7 @@ defmodule Kathikon.Storage.EctoTest do
   describe "migration" do
     test "down drops the tables and up recreates them" do
       run = fn direction ->
-        Ecto.Migrator.run(TestRepo, [{1, Kathikon.Test.EctoMigration}], direction,
+        Ecto.Migrator.run(EctoSupport.repo(), [{1, Kathikon.Test.EctoMigration}], direction,
           all: true,
           log: false
         )
@@ -104,21 +104,17 @@ defmodule Kathikon.Storage.EctoTest do
 
       assert [1] = run.(:down)
 
-      assert {:error, %{postgres: %{code: :undefined_table}}} =
-               TestRepo.query("SELECT 1 FROM kathikon_jobs")
+      assert {:error, _} = EctoSupport.query("SELECT 1 FROM kathikon_jobs")
 
       assert [1] = run.(:up)
-      assert {:ok, _} = TestRepo.query("SELECT 1 FROM kathikon_jobs")
-      assert {:ok, _} = TestRepo.query("SELECT 1 FROM kathikon_history")
-      assert {:ok, _} = TestRepo.query("SELECT 1 FROM kathikon_batches")
-      assert {:ok, _} = TestRepo.query("SELECT 1 FROM kathikon_schedules")
+      assert {:ok, _} = EctoSupport.query("SELECT 1 FROM kathikon_jobs")
+      assert {:ok, _} = EctoSupport.query("SELECT 1 FROM kathikon_history")
+      assert {:ok, _} = EctoSupport.query("SELECT 1 FROM kathikon_batches")
+      assert {:ok, _} = EctoSupport.query("SELECT 1 FROM kathikon_schedules")
     end
 
     test "creates the claim and uniqueness indexes" do
-      {:ok, %{rows: rows}} =
-        TestRepo.query("SELECT indexname FROM pg_indexes WHERE tablename = 'kathikon_jobs'")
-
-      names = List.flatten(rows)
+      names = EctoSupport.index_names("kathikon_jobs")
       assert "kathikon_jobs_claim_index" in names
       assert "kathikon_jobs_unique_index" in names
     end
@@ -170,6 +166,26 @@ defmodule Kathikon.Storage.EctoTest do
       assert length(Storage.all()) == 10
     end
 
+    test "concurrent claimers receive disjoint jobs" do
+      for n <- 1..60 do
+        {:ok, _} = Storage.insert(Job.build(SuccessWorker, %{"n" => n}, queue: :disjoint))
+      end
+
+      claimant = %{node: node(), pid: "t", claimed_at: DateTime.utc_now(), dispatcher_id: self()}
+
+      ids =
+        1..6
+        |> Enum.map(fn _ ->
+          Task.async(fn -> EctoStorage.claim_available_jobs(:disjoint, 20, claimant) end)
+        end)
+        |> Task.await_many(30_000)
+        |> Enum.flat_map(fn {:ok, jobs} -> Enum.map(jobs, & &1.id) end)
+
+      assert length(ids) == 60
+      assert length(Enum.uniq(ids)) == 60
+    end
+
+    @tag :row_locks
     test "a claim skips rows another transaction holds locked" do
       {:ok, held} = Storage.insert(Job.build(SuccessWorker, %{"held" => true}, priority: 9))
       {:ok, free} = Storage.insert(Job.build(SuccessWorker, %{"held" => false}, []))
@@ -177,8 +193,8 @@ defmodule Kathikon.Storage.EctoTest do
 
       locker =
         Task.async(fn ->
-          TestRepo.transaction(fn ->
-            TestRepo.query!("SELECT id FROM kathikon_jobs WHERE id = $1 FOR UPDATE", [held.id])
+          EctoSupport.repo().transaction(fn ->
+            EctoSupport.query!("SELECT id FROM kathikon_jobs WHERE id = $1 FOR UPDATE", [held.id])
             send(parent, :locked)
 
             receive do
@@ -230,7 +246,7 @@ defmodule Kathikon.Storage.EctoTest do
 
     defp row(id) do
       sql = "SELECT unique_fingerprint, finished_at FROM kathikon_jobs WHERE id = $1"
-      %{rows: [[fingerprint, finished_at]]} = TestRepo.query!(sql, [id])
+      %{rows: [[fingerprint, finished_at]]} = EctoSupport.query!(sql, [id])
       {fingerprint, finished_at}
     end
 
@@ -239,7 +255,12 @@ defmodule Kathikon.Storage.EctoTest do
       failed_at = give_up!(job, :dead, 600)
 
       {_fingerprint, finished_at} = row(job.id)
-      assert NaiveDateTime.compare(finished_at, DateTime.to_naive(failed_at)) == :eq
+
+      assert NaiveDateTime.compare(
+               EctoSupport.to_naive(finished_at),
+               DateTime.to_naive(failed_at)
+             ) ==
+               :eq
     end
 
     test "clear_unique_index/1 frees the fingerprint of old failed and dead jobs and keeps the jobs" do

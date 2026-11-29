@@ -5,6 +5,9 @@ defmodule Kathikon.StorageBehaviourTest do
 
   @moduletag :storage_behaviour
 
+  # A queue no dispatcher polls. In the Ecto suite a running `:default` dispatcher could
+  # claim these jobs before the test claims them itself.
+
   setup do
     Storage.setup()
     Storage.clear_jobs!()
@@ -13,7 +16,7 @@ defmodule Kathikon.StorageBehaviourTest do
 
   test "insert and get job" do
     job =
-      Job.build(Kathikon.Workers.SuccessWorker, %{}, queue: :default)
+      Job.build(Kathikon.Workers.SuccessWorker, %{}, queue: :storage_behaviour)
       |> Map.put(:state, :available)
 
     assert {:ok, id} = Storage.insert_job(job)
@@ -23,7 +26,7 @@ defmodule Kathikon.StorageBehaviourTest do
 
   test "claim complete and history" do
     job =
-      Job.build(Kathikon.Workers.SuccessWorker, %{}, queue: :default)
+      Job.build(Kathikon.Workers.SuccessWorker, %{}, queue: :storage_behaviour)
       |> Map.put(:state, :available)
       |> Map.put(:available_at, DateTime.utc_now())
 
@@ -53,7 +56,7 @@ defmodule Kathikon.StorageBehaviourTest do
 
   test "fail retry and dead letter" do
     job =
-      Job.build(Kathikon.Workers.FailWorker, %{}, queue: :default, max_attempts: 1)
+      Job.build(Kathikon.Workers.FailWorker, %{}, queue: :storage_behaviour, max_attempts: 1)
       |> Map.put(:state, :available)
       |> Map.put(:available_at, DateTime.utc_now())
 
@@ -70,7 +73,7 @@ defmodule Kathikon.StorageBehaviourTest do
 
   test "update_job delegates through the facade" do
     job =
-      Job.build(Kathikon.Workers.SuccessWorker, %{}, queue: :default)
+      Job.build(Kathikon.Workers.SuccessWorker, %{}, queue: :storage_behaviour)
       |> Map.put(:state, :available)
 
     {:ok, id} = Storage.insert_job(job)

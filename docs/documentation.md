@@ -1,8 +1,8 @@
 # Kathikon documentation
 
-Kathikon (καθήκον, "duty" or "obligation") is a BEAM-native durable job queue for Elixir. Jobs are persisted in Mnesia (default) or PostgreSQL through Ecto, executed by OTP supervisors and dispatchers, and tracked through an explicit state machine.
+Kathikon (καθήκον, "duty" or "obligation") is a BEAM-native durable job queue for Elixir. Jobs are persisted in Mnesia (default) or in PostgreSQL, MySQL or SQLite through Ecto, executed by OTP supervisors and dispatchers, and tracked through an explicit state machine.
 
-**Current release:** v0.6.0, the Ecto storage backend for PostgreSQL (`Kathikon.Storage.Ecto`).
+**Current release:** v0.6.0, the Ecto storage backend for PostgreSQL, MySQL and SQLite (`Kathikon.Storage.Ecto`).
 
 Earlier releases: v0.5.0 job uniqueness, v0.3.0 the LiveDashboard page (`Kathikon.LiveDashboard.Page`), v0.2.1 operations tooling (`Kathikon.Dashboard`, `mix kathikon.ops`) and v0.2.0 control, scheduling, batches and correctness. See the [changelog](../CHANGELOG.md).
 
@@ -19,7 +19,7 @@ Earlier releases: v0.5.0 job uniqueness, v0.3.0 the LiveDashboard page (`Kathiko
 | [Cancellation](guides/cancellation.md) | Which states can be cancelled, API usage |
 | [Storage](storage.md) | Storage behaviour, Mnesia tables, lifecycle |
 | [Storage and embedding](guides/storage-and-embedding.md) | Startup, Livebook, tests, backends |
-| [Ecto backend](guides/ecto-backend.md) | PostgreSQL setup, migration, supervision order, enqueueing from scripts |
+| [Ecto backend](guides/ecto-backend.md) | Database setup, migration, supervision order, enqueueing from scripts |
 | [Job lifecycle](job_lifecycle.md) | States, transitions and history events |
 | [Batches](batches.md) | Parent and child jobs with a continuation job |
 | [Bulk enqueue](guides/bulk-enqueue.md) | `insert_many/2` and streaming batch append |

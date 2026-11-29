@@ -4,13 +4,13 @@ Kathikon v0.2.0 introduces a formal `Kathikon.Storage` behaviour. Mnesia remains
 
 ## Why a behaviour?
 
-Another backend implements the same atomic callbacks and needs no change in the dispatchers or the management API. Two ship: Mnesia (the default) and Ecto for PostgreSQL (see the [Ecto backend guide](guides/ecto-backend.md)). `insert_jobs/2` is the bulk-write callback. A backend that omits it gets one `insert/1` per plain job and one `insert_unique/2` per unique job. Without `insert_unique/2`, a unique job returns `{:error, :unique_not_supported}`.
+Another backend implements the same atomic callbacks and needs no change in the dispatchers or the management API. Two ship: Mnesia (the default) and Ecto for PostgreSQL, MySQL and SQLite (see the [Ecto backend guide](guides/ecto-backend.md)). `insert_jobs/2` is the bulk-write callback. A backend that omits it gets one `insert/1` per plain job and one `insert_unique/2` per unique job. Without `insert_unique/2`, a unique job returns `{:error, :unique_not_supported}`.
 
 Batches and schedules go through the same behaviour (`write_batch/1`, `open_batch/2`, `close_batch/1`, `write_schedule/1`, and so on), so a backend that implements them also runs `Kathikon.Batch` and the built-in cron scheduler. A backend that omits them cannot.
 
 ## Atomic operations
 
-All lifecycle transitions (`claim_job`, `complete_job`, `fail_job`, `retry_job`, `discard_job`, `cancel_job`, `move_to_dead_letter`) run inside one storage transaction: a Mnesia transaction, or a Postgres transaction with a row lock (`FOR UPDATE`). Claims on Postgres use `FOR UPDATE SKIP LOCKED`. Avoid read-then-update patterns across separate calls.
+All lifecycle transitions (`claim_job`, `complete_job`, `fail_job`, `retry_job`, `discard_job`, `cancel_job`, `move_to_dead_letter`) run inside one storage transaction: a Mnesia transaction, or a SQL transaction with a row lock (`FOR UPDATE`; SQLite takes the write lock for the whole transaction instead). Claims on PostgreSQL and MySQL use `FOR UPDATE SKIP LOCKED`. Avoid read-then-update patterns across separate calls.
 
 ## Result storage
 

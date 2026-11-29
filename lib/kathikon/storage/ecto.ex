@@ -1,7 +1,8 @@
 if Code.ensure_loaded?(Ecto.Adapters.SQL) do
   defmodule Kathikon.Storage.Ecto do
     @moduledoc """
-    PostgreSQL implementation of `Kathikon.Storage`, built on Ecto. New in v0.6.0.
+    SQL implementation of `Kathikon.Storage`, built on Ecto, for PostgreSQL, MySQL 8
+    and SQLite. New in v0.6.0.
 
     Use it when your app and its one-off `mix` or `eval` tasks must share one job
     store, or when several nodes run dispatchers against the same queues. The jobs live
@@ -10,9 +11,35 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
 
     The module implements every callback of `Kathikon.Storage`, optional ones included.
     Functions that implement callbacks take their documentation from the callback. It
-    is compiled only when `ecto_sql` is available. Your app must depend on `ecto_sql`
-    and `postgrex`, which Kathikon lists as optional dependencies. Tested on
-    PostgreSQL 14 and 16.
+    is compiled only when `ecto_sql` is available.
+
+    ## Databases
+
+    The backend picks its SQL from the adapter of your repo. Your app depends on
+    `ecto_sql` and the driver of its database, which Kathikon lists as optional
+    dependencies.
+
+    | Database | Adapter | Driver | Tested on | Nodes |
+    |----------|---------|--------|-----------|-------|
+    | PostgreSQL | `Ecto.Adapters.Postgres` | `postgrex` | 14 and 16 | many |
+    | MySQL | `Ecto.Adapters.MyXQL` | `myxql` | 8.0 and 8.4 | many |
+    | SQLite | `Ecto.Adapters.SQLite3` | `ecto_sqlite3` | 3.35 and newer | one |
+
+    `setup/0` raises `ArgumentError` for any other adapter. It raises a `RuntimeError`
+    for a MySQL server older than 8.0.1 (it has no `SKIP LOCKED`), a MariaDB server, or
+    a SQLite older than 3.35 (it has no `RETURNING`). SQLite allows one writer at a time and its file belongs to
+    one machine, so it suits a single node, a script and an embedded app, not a
+    cluster. Each backend keeps the behaviour of the others, and the same storage
+    contract suite runs against all three. How each does it differs:
+
+      * PostgreSQL locks the job rows with `FOR UPDATE SKIP LOCKED`, and serializes unique
+        inserts with a transaction-scoped advisory lock.
+      * MySQL locks the same way, but claims one state at a time, pins the index of the
+        claim and promotion queries, and runs every transaction at `READ COMMITTED`. It serializes unique inserts with the
+        `kathikon_locks` table: 256 rows, one `SELECT ... FOR UPDATE` per fingerprint.
+        It retries a transaction that InnoDB aborts for a deadlock, three times.
+      * SQLite takes no row locks. Every transaction starts with `BEGIN IMMEDIATE`, so
+        writers queue up and each one sees the committed state of all earlier writers.
 
     ## Configuration
 
@@ -32,9 +59,10 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
         `Kathikon.Config.dispatch?/0`.
       * `:insert_many_chunk_size` - default chunk size for `insert_jobs/2` (500).
 
-    `setup/0` does not create tables. It checks that the repo is running and that
-    `kathikon_jobs` exists. It raises `ArgumentError` when the repo is not running, and
-    raises with the migration to run when the tables are missing.
+    `setup/0` does not create tables. It checks that the repo is running, that its
+    adapter is supported and that `kathikon_jobs` exists. It raises `ArgumentError` when
+    the repo is not running, and raises with the migration to run when the tables are
+    missing.
     Create the tables with `Kathikon.Storage.Ecto.Migration`. See
     `docs/guides/ecto-backend.md` for the full setup.
 
@@ -46,9 +74,11 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
     | `kathikon_history` | `id`, `seq`, `job_id`, `inserted_at`, `payload` | one row per history event |
     | `kathikon_batches` | `batch_id`, `parent_job_id`, `status`, `payload` | one row per batch |
     | `kathikon_schedules` | `id`, `payload` | one row per recurring schedule |
+    | `kathikon_locks` | `id` | MySQL only: 256 rows that serialize unique inserts |
 
     Atoms (`queue`, `state`, `status`) and modules (`worker`) are stored as text. The
-    `payload` column (`bytea`) holds the whole job, event, batch or schedule as an
+    `payload` column (`bytea`, `blob` on SQLite, `longblob` on MySQL) holds the whole
+    job, event, batch or schedule as an
     Erlang term (`:erlang.term_to_binary/1`), read back with `:erlang.binary_to_term/2`
     and the `:safe` option. The other columns are copies for querying and are rewritten
     on every write. The payload is the source of truth: do not change a job with SQL,
@@ -58,30 +88,38 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
     `finished_at` holds `completed_at`, else `discarded_at`, else `cancelled_at`, else
     `failed_at`, else `inserted_at`. The pruner compares it with a cutoff, and so does
     `clear_unique_index/1` for failed and dead jobs. `kathikon_history.seq` orders
-    events that share an `inserted_at`. Timestamps are `utc_datetime_usec`.
+    events that share an `inserted_at`; SQLite has no `seq` column and uses its `rowid`.
+    Timestamps are `utc_datetime_usec`.
 
     ## Transactions and claims
 
-    Every callback that writes runs in one `Repo.transaction/1`. A transition locks its
-    job row with `SELECT ... FOR UPDATE`, so two transitions of the same job queue up.
-    A rolled-back transaction becomes `{:error, reason}`.
+    Every callback that writes runs in one transaction. On PostgreSQL and MySQL a
+    transition locks its job row with `SELECT ... FOR UPDATE`, so two transitions of the
+    same job queue up. On SQLite the transaction itself is the lock. A rolled-back
+    transaction becomes `{:error, reason}`.
 
-    `claim_available_jobs/3` and `claim_and_start_available_jobs/3` select due rows with
-    `FOR UPDATE SKIP LOCKED`, ordered by priority descending, then `available_at`, then
-    `inserted_at`. A row that another transaction holds locked is skipped, not waited
-    for, so dispatchers on different nodes never claim the same job and never block each
-    other. `claim_job/2`, which targets one id, uses a plain `FOR UPDATE` and waits.
-    `promote_scheduled/1` also uses `SKIP LOCKED` and promotes at most 1,000 jobs per
-    call.
+    `claim_available_jobs/3` and `claim_and_start_available_jobs/3` select due rows,
+    ordered by priority descending, then `available_at`, then `inserted_at`. On
+    PostgreSQL and MySQL the select uses `FOR UPDATE SKIP LOCKED`: a row that another
+    transaction holds locked is skipped, not waited for, so dispatchers on different
+    nodes never claim the same job and never block each other. MySQL runs one select
+    for `:available` and one for `:retryable`, and merges them, because one select over
+    both states would lock every claimable row of the queue. On SQLite a claim runs in
+    an immediate transaction, so a second claimer waits for the first to commit.
+    `claim_job/2`, which targets one id, waits for the row. `promote_scheduled/1` claims
+    the same way and promotes at most 1,000 jobs per call.
 
     ## Uniqueness
 
     The fingerprint of a unique insert is stored in `kathikon_jobs.unique_fingerprint`.
-    `insert_unique/2` first takes a transaction-scoped advisory lock on the fingerprint
-    (`pg_advisory_xact_lock`), then looks for a job with the same fingerprint, a state
-    in the `:states` list and an anchor timestamp inside the period, then writes. Inserts
-    with the same fingerprint wait for each other, so concurrent duplicates produce one
-    job. Other inserts do not wait. There is no unique index: the lock provides the
+    `insert_unique/2` first locks the fingerprint until the transaction ends, then looks
+    for a job with the same fingerprint, a state in the `:states` list and an anchor
+    timestamp inside the period, then writes. The lock is a transaction-scoped advisory
+    lock (`pg_advisory_xact_lock`) on PostgreSQL, and a `SELECT ... FOR UPDATE` of one
+    of the 256 rows of `kathikon_locks` on MySQL. SQLite needs none, because its
+    transactions never overlap. Inserts with the same fingerprint wait for each other,
+    so concurrent duplicates produce one job. Other inserts do not wait, except on
+    SQLite, where all writers queue. There is no unique index: the lock provides the
     guarantee. `insert_jobs/2` takes the locks of a chunk in sorted order, so overlapping
     chunks from different callers cannot deadlock.
 
@@ -95,16 +133,22 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
     ## Bulk insert
 
     `insert_jobs/2` runs one transaction per chunk of `:chunk_size` jobs. A chunk with no
-    uniqueness is written with multi-row `INSERT ... ON CONFLICT DO NOTHING` statements
-    of at most 2,000 rows, and a job whose id already exists is reported as an error. A
+    uniqueness is written with multi-row inserts of at most 2,000 rows that skip
+    existing ids (`ON CONFLICT DO NOTHING`; MySQL checks the ids first and falls back to
+    single inserts), and a job whose id already exists is reported as an error. A
     chunk that has any unique job is written job by job, so that each fingerprint is
     checked under its lock. History events are written in statements of at most 2,000
     rows.
 
     ## Limitations
 
-      * PostgreSQL only. The backend uses `FOR UPDATE SKIP LOCKED`, advisory locks and
-        `hashtextextended/2`.
+      * PostgreSQL, MySQL 8 and SQLite only. MariaDB and other databases are refused.
+      * SQLite is for one node. Do not put its file on a network share or share it
+        between machines. Its writers queue behind one lock, so keep the repo pool small.
+      * On MySQL, Kathikon sets `READ COMMITTED` for each of its own transactions, so you
+        need not change the isolation level of your repo. Do not read or write the
+        Kathikon tables inside a long transaction of your own, because the row locks it
+        holds make claims skip or wait.
       * A job claimed by a node that dies stays `:claimed` or `:running`. There are no
         leases yet.
       * `list_jobs/1`, `list_dead_jobs/1`, `all/0` and `prunable_jobs/1` decode every
@@ -134,8 +178,8 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
 
         iex> job = Kathikon.Job.build(MyApp.EmailWorker, %{}, queue: :priority, priority: 3)
         iex> {:ok, _stored} = Kathikon.Storage.Ecto.insert(job)
-        iex> sql = "SELECT queue, state, priority FROM kathikon_jobs WHERE id = $1"
-        iex> %{rows: [row]} = Ecto.Adapters.SQL.query!(Kathikon.Config.repo!(), sql, [job.id])
+        iex> sql = "SELECT queue, state, priority FROM kathikon_jobs WHERE id = '\#{job.id}'"
+        iex> %{rows: [row]} = Ecto.Adapters.SQL.query!(Kathikon.Config.repo!(), sql, [])
         iex> row
         ["priority", "available", 3]
 
@@ -165,7 +209,7 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
     import Ecto.Query
 
     alias Kathikon.{Config, History, Job, Job.StateMachine, Unique}
-    alias Kathikon.Storage.Ecto.{BatchRecord, HistoryRecord, JobRecord, ScheduleRecord}
+    alias Kathikon.Storage.Ecto.{BatchRecord, Dialect, HistoryRecord, JobRecord, ScheduleRecord}
 
     @dialyzer {:no_return, abort: 1}
 
@@ -180,15 +224,21 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
     @impl true
     def setup do
       repo = Config.repo!()
-      ensure_tables!(repo)
-      :ok
+      ensure_started!(repo)
+      dialect = Dialect.for_repo(repo)
+      ensure_tables!(repo, dialect)
+
+      case dialect.check_version(repo) do
+        :ok -> :ok
+        {:error, message} -> raise message
+      end
     end
 
     @impl true
     def clear_jobs!, do: clear_jobs!(3)
 
     # A running dispatcher or pruner can lock the same rows in another order, and
-    # PostgreSQL then aborts one side with a deadlock. The reset is retried.
+    # the database then aborts one side with a deadlock. The reset is retried.
     defp clear_jobs!(attempts) do
       {:ok, :ok} =
         tx(fn ->
@@ -199,8 +249,8 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
 
       :ok
     rescue
-      error in Postgrex.Error ->
-        if attempts > 1 and match?(%{code: :deadlock_detected}, error.postgres) do
+      error ->
+        if attempts > 1 and dialect().deadlock?(error) do
           clear_jobs!(attempts - 1)
         else
           reraise error, __STACKTRACE__
@@ -211,24 +261,27 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
     @impl true
     def reset!, do: clear_jobs!()
 
-    defp ensure_tables!(repo) do
+    defp ensure_started!(repo) do
       if is_nil(Process.whereis(repo)) do
         raise ArgumentError,
               "#{inspect(repo)} is not started. Start it before Kathikon, " <>
                 "and set `config :kathikon, autostart: false` so the app does not " <>
                 "start Kathikon before your repo."
       end
+    end
 
+    defp ensure_tables!(repo, dialect) do
       case repo.query("SELECT 1 FROM kathikon_jobs LIMIT 0", []) do
         {:ok, _} ->
           :ok
 
-        {:error, %{postgres: %{code: :undefined_table}}} ->
-          raise "Kathikon tables are missing. Add a migration that calls " <>
-                  "Kathikon.Storage.Ecto.Migration.up/0 and run it."
-
         {:error, error} ->
-          raise error
+          if dialect.missing_table?(error) do
+            raise "Kathikon tables are missing. Add a migration that calls " <>
+                    "Kathikon.Storage.Ecto.Migration.up/0 and run it."
+          else
+            raise error
+          end
       end
     end
 
@@ -318,17 +371,18 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
       job
     end
 
-    # One transaction-scoped advisory lock per fingerprint, taken in sorted order
-    # so two chunks that share fingerprints cannot deadlock.
+    # One lock per fingerprint for the rest of the transaction, taken in sorted order
+    # so two chunks that share fingerprints cannot deadlock. How the lock is taken
+    # depends on the database: see `Kathikon.Storage.Ecto.Dialect`.
     defp lock_fingerprints(uniques) do
-      for %{fingerprint: fingerprint} <- uniques do
-        fingerprint
-      end
-      |> Enum.uniq()
-      |> Enum.sort()
-      |> Enum.each(fn fingerprint ->
-        repo().query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [fingerprint])
-      end)
+      fingerprints =
+        for %{fingerprint: fingerprint} <- uniques do
+          fingerprint
+        end
+        |> Enum.uniq()
+        |> Enum.sort()
+
+      dialect().lock_fingerprints(repo(), fingerprints)
     end
 
     @impl true
@@ -454,18 +508,42 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
     defp claimable_jobs(queue, limit, now) do
       queue_name = to_string(queue)
       now = usec(now)
+      groups = dialect().claim_state_groups(@claimable_states)
 
-      from(j in JobRecord,
-        where:
-          j.queue == ^queue_name and j.state in ^@claimable_states and j.available_at <= ^now,
-        order_by: [desc: j.priority, asc: j.available_at, asc: j.inserted_at],
-        limit: ^limit,
-        lock: "FOR UPDATE SKIP LOCKED",
-        select: {j.id, j.payload}
-      )
-      |> repo().all()
-      |> Enum.map(&decode_row/1)
+      jobs =
+        Enum.flat_map(groups, fn states ->
+          from(j in JobRecord,
+            where: j.queue == ^queue_name and j.state in ^states and j.available_at <= ^now,
+            order_by: [desc: j.priority, asc: j.available_at, asc: j.inserted_at],
+            limit: ^limit,
+            select: {j.id, j.payload}
+          )
+          |> with_index_hint(:claim)
+          |> with_lock(dialect().claim_lock())
+          |> repo().all()
+          |> Enum.map(&decode_row/1)
+        end)
+
+      # One group is already in claim order. With several, merge them and keep the best.
+      case groups do
+        [_single] -> jobs
+        _several -> jobs |> Enum.sort_by(&claim_order/1) |> Enum.take(limit)
+      end
     end
+
+    defp with_index_hint(query, name) do
+      case dialect().index_hint(name) do
+        nil -> query
+        hint -> from(j in query, hints: [unsafe_fragment(^hint)])
+      end
+    end
+
+    defp claim_order(job) do
+      {-(job.priority || 0), usec_value(job.available_at), usec_value(job.inserted_at)}
+    end
+
+    defp usec_value(nil), do: 0
+    defp usec_value(%DateTime{} = datetime), do: DateTime.to_unix(datetime, :microsecond)
 
     @impl true
     def start_job(%Job{} = job, claimant, now \\ DateTime.utc_now()) do
@@ -806,10 +884,12 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
 
     @impl true
     def list_history(job_id) do
+      order_column = dialect().history_order_column()
+
       events =
         from(h in HistoryRecord,
           where: h.job_id == ^job_id,
-          order_by: [asc: h.inserted_at, asc: fragment("seq")],
+          order_by: [asc: h.inserted_at, asc: fragment("?", literal(^order_column))],
           select: h.payload
         )
         |> repo().all()
@@ -843,9 +923,10 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
         where: j.state == "scheduled" and j.scheduled_at <= ^now,
         order_by: [asc: j.scheduled_at],
         limit: ^@promote_limit,
-        lock: "FOR UPDATE SKIP LOCKED",
         select: {j.id, j.payload}
       )
+      |> with_index_hint(:scheduled)
+      |> with_lock(dialect().claim_lock())
       |> repo().all()
       |> Enum.map(&decode_row/1)
     end
@@ -978,12 +1059,7 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
       jobs
       |> Enum.map(&job_row(&1, nil))
       |> Enum.chunk_every(@rows_per_statement)
-      |> Enum.flat_map(fn rows ->
-        {_count, returned} =
-          repo().insert_all(JobRecord, rows, on_conflict: :nothing, returning: [:id])
-
-        Enum.map(returned, & &1.id)
-      end)
+      |> Enum.flat_map(&dialect().insert_new_ids(repo(), JobRecord, &1))
       |> MapSet.new()
     end
 
@@ -1352,9 +1428,10 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
         payload: :erlang.term_to_binary(batch)
       }
 
-      repo().insert_all(BatchRecord, [row],
-        on_conflict: {:replace, [:parent_job_id, :status, :payload]},
-        conflict_target: :batch_id
+      repo().insert_all(
+        BatchRecord,
+        [row],
+        dialect().upsert_opts([:parent_job_id, :status, :payload], :batch_id)
       )
 
       batch
@@ -1362,7 +1439,11 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
 
     defp read_batch(batch_id, opts \\ []) do
       query = from(b in BatchRecord, where: b.batch_id == ^batch_id, select: b.payload)
-      query = if Keyword.get(opts, :lock, false), do: lock(query, "FOR UPDATE"), else: query
+
+      query =
+        if Keyword.get(opts, :lock, false),
+          do: with_lock(query, dialect().row_lock()),
+          else: query
 
       case repo().one(query) do
         nil -> nil
@@ -1380,10 +1461,7 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
     def write_schedule(schedule) do
       row = %{id: schedule.id, payload: :erlang.term_to_binary(schedule)}
 
-      repo().insert_all(ScheduleRecord, [row],
-        on_conflict: {:replace, [:payload]},
-        conflict_target: :id
-      )
+      repo().insert_all(ScheduleRecord, [row], dialect().upsert_opts([:payload], :id))
 
       {:ok, schedule}
     end
@@ -1413,7 +1491,11 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
 
     defp read_job(id, opts \\ []) do
       query = from(j in JobRecord, where: j.id == ^id, select: {j.id, j.payload})
-      query = if Keyword.get(opts, :lock, false), do: lock(query, "FOR UPDATE"), else: query
+
+      query =
+        if Keyword.get(opts, :lock, false),
+          do: with_lock(query, dialect().row_lock()),
+          else: query
 
       case repo().one(query) do
         nil -> nil
@@ -1433,10 +1515,7 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
     # Inserts one job row. The conflict clause keeps a duplicate id from raising
     # and aborting the whole Postgres transaction.
     defp insert_row(%Job{} = job, fingerprint) do
-      case repo().insert_all(JobRecord, [job_row(job, fingerprint)], on_conflict: :nothing) do
-        {1, _} -> :inserted
-        {0, _} -> :exists
-      end
+      dialect().insert_row(repo(), JobRecord, job_row(job, fingerprint))
     end
 
     defp write_job(%Job{} = job) do
@@ -1651,7 +1730,15 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
 
     defp repo, do: Config.repo!()
 
-    defp tx(fun), do: repo().transaction(fun)
+    defp dialect, do: Dialect.for_repo(repo())
+
+    # A database without the lock (`nil`) skips it: SQLite serializes writers instead.
+    # Ecto only accepts a literal lock string, so each lock has its own clause.
+    defp with_lock(query, nil), do: query
+    defp with_lock(query, :update), do: lock(query, "FOR UPDATE")
+    defp with_lock(query, :skip_locked), do: lock(query, "FOR UPDATE SKIP LOCKED")
+
+    defp tx(fun), do: dialect().transaction(repo(), fun)
 
     defp abort(reason), do: repo().rollback(reason)
   end
