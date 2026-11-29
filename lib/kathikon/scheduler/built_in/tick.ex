@@ -1,8 +1,41 @@
 defmodule Kathikon.Scheduler.BuiltIn.Tick do
   @moduledoc """
-  Evaluates recurring cron schedules and enqueues due jobs.
+  Process that fires due recurring schedules of `Kathikon.Scheduler.BuiltIn`.
 
-  Ticks every `scheduler_interval` ms (same default as `Kathikon.Scheduler.Promoter`).
+  One tick process runs per node, supervised by the Kathikon runtime. It does
+  not start when `config :kathikon, cron_tick: false`. The Quantum adapter
+  does not need it.
+
+  ## Configuration
+
+    * `scheduler_interval` - milliseconds between ticks. Default `1_000`. The
+      promoter of scheduled jobs reads the same key.
+
+  ## How a tick works
+
+  On each tick the process loads every stored schedule. A schedule is due when
+  all five fields of its cron expression match the current minute in the
+  configured timezone and its `last_fired_at` is in an earlier minute. For each
+  due schedule the tick calls `Kathikon.insert/3` with the schedule's worker,
+  args, queue and options. After a successful insert it stores `last_fired_at`
+  and emits `[:kathikon, :scheduler, :fired]`. A failed insert leaves the
+  schedule unmarked, so the next tick in the same minute tries again.
+
+  A tick that fired at least one schedule emits `[:kathikon, :scheduler, :cron_tick]`
+  with the measurement `%{fired: count}` and empty metadata. Ticks that fire
+  nothing emit no event.
+
+  Keep `scheduler_interval` well below 60_000, or matching minutes are skipped.
+  A minute that no tick lands in, for example during downtime, is not
+  made up later.
+
+  ## Start options
+
+  The runtime starts the tick process with no options. Tests can pass:
+
+    * `:interval` - tick period in ms. Default is `scheduler_interval`.
+    * `:name` - registered name. Default `Kathikon.Scheduler.BuiltIn.Tick`.
+      `false` or `nil` starts the process unnamed.
   """
 
   use GenServer
@@ -11,6 +44,7 @@ defmodule Kathikon.Scheduler.BuiltIn.Tick do
 
   @tick :tick
 
+  @doc false
   def start_link(opts \\ []) do
     {name, opts} = Keyword.pop(opts, :name, __MODULE__)
     server_opts = if name in [false, nil], do: [], else: [name: name]

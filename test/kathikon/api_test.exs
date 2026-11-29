@@ -201,7 +201,30 @@ defmodule Kathikon.SchedulerPrunerTest do
 
     send(pruner, :tick)
 
-    assert_receive {:telemetry, [:kathikon, :pruner, :tick], %{pruned: 1}, %{}}
+    assert_receive {:telemetry, [:kathikon, :pruner, :tick], %{pruned: 1, unique_cleared: 0}, %{}}
+  end
+
+  test "pruner emits tick telemetry when only index rows are cleared", %{pruner: pruner} do
+    attach_handler([:kathikon, :pruner, :tick], self())
+
+    Mox.expect(@mock, :prunable_jobs, fn _ -> [] end)
+    Mox.expect(@mock, :clear_unique_index, fn %DateTime{} -> 3 end)
+
+    send(pruner, :tick)
+
+    assert_receive {:telemetry, [:kathikon, :pruner, :tick], %{pruned: 0, unique_cleared: 3}, %{}}
+  end
+
+  test "pruner skips tick telemetry when nothing is pruned or cleared", %{pruner: pruner} do
+    attach_handler([:kathikon, :pruner, :tick], self())
+
+    Mox.expect(@mock, :prunable_jobs, fn _ -> [] end)
+    Mox.expect(@mock, :clear_unique_index, fn _ -> 0 end)
+
+    send(pruner, :tick)
+    _ = :sys.get_state(pruner)
+
+    refute_received {:telemetry, [:kathikon, :pruner, :tick], _, _}
   end
 
   test "storage facade delegates lifecycle functions to the configured backend" do

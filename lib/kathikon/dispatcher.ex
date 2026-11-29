@@ -1,8 +1,119 @@
 defmodule Kathikon.Dispatcher do
-  @moduledoc """
-  Claims and executes jobs for a single queue.
+  @moduledoc ~S"""
+  Process that claims and runs the jobs of one queue on this node.
 
-  Uses atomic storage claiming and lifecycle callbacks.
+  `Kathikon.Queue` starts one dispatcher per queue, registered in
+  `Kathikon.Registry` under `{:dispatcher, queue}`. A dispatcher loops: it
+  polls storage for jobs that are ready, starts a task for each one, and writes
+  the outcome back to storage when the task returns.
+
+  ## Configuration
+
+    * `queues: [name: [concurrency: n]]` - the most jobs this dispatcher runs
+      at once. Default `10`, also for a queue that is not listed.
+    * `poll_interval` - milliseconds between polls. Default `200`. The next poll
+      is scheduled after the current one finishes.
+
+  Both are read when the dispatcher starts, so changing them needs a restart
+  of the dispatcher. Pausing is checked on every poll, see
+  `Kathikon.QueueControl`.
+
+  ## How a poll works
+
+    1. If the queue is paused, the poll ends.
+    2. The free slots are `concurrency` minus the jobs running now. With no free
+       slot, the poll ends.
+    3. The dispatcher asks the storage backend to claim and start up to that
+       many jobs in one atomic step. A job is claimable when its state is
+       `:available` or `:retryable` and its `available_at` is not in the future.
+       Jobs come highest `priority` first, then by oldest `available_at`. Each
+       claimed job goes from `:claimed` to `:running`, so no job stays
+       `:claimed`, and two dispatchers never get the same job. If storage
+       returns an error, the poll ends and the next poll tries again.
+    4. For every job started, the dispatcher emits `[:kathikon, :dispatcher, :poll]`
+       (measurement `%{count: 1}`), `[:kathikon, :job, :claimed]` and
+       `[:kathikon, :job, :started]`, then starts a linked task that runs
+       `worker.perform(job)`.
+
+  ## How a job finishes
+
+  The task times the call and sends the result to the dispatcher, which writes
+  it to storage. The attempt number is the job's `attempts` plus one. The worker
+  result decides the new state:
+
+  | `perform/1` result                     | Storage call and new state                                              |
+  | -------------------------------------- | ----------------------------------------------------------------------- |
+  | `:ok`                                  | Completed. The stored result is `:ok` (`nil` with `result: :discard`).  |
+  | `{:ok, value}`                         | Completed with `value` as the result (`nil` with `result: :discard`).   |
+  | `{:sleep, seconds}`, integer `> 0`     | Deferred: back to `:scheduled` at now plus `seconds`. Not an attempt.   |
+  | `{:sleep, other}`                      | Failed as `{:invalid_sleep, other}`, counted as an attempt.             |
+  | `{:discard, reason}`                   | Discarded. No retry.                                                    |
+  | `{:retry, reason}`                     | Failed with `reason`, the same as `{:error, reason}`.                   |
+  | `{:error, reason}`                     | Failed with `reason`.                                                   |
+  | exception raised                       | Failed with `{:exception, exception, stacktrace}`.                      |
+  | `throw`, `exit` or other error raised  | Failed with `{kind, reason}`, where kind is `:throw`, `:exit` or `:error`. |
+
+  A failed attempt takes one of two paths:
+
+    * When the attempt number is below the job's `max_attempts`, the job becomes
+      `:retryable` and its `available_at` moves forward by a backoff of
+      `min(attempt * attempt * 5, 86_400)` seconds. The error is appended to the
+      job's `errors`.
+    * Otherwise the job goes through `:failed` to `:dead`.
+
+  Any other return value is not handled: the dispatcher process fails with a
+  `CaseClauseError` and `Kathikon.Queue` restarts it, and the job stays
+  `:running`. Return one of the shapes above.
+
+  If storage rejects the write (for example because the job was changed
+  meanwhile), the dispatcher drops the outcome without events and the job keeps
+  the state storage has. After a completed, failed or discarded job is written,
+  the dispatcher tells `Kathikon.Batch` so the parent batch can advance.
+
+  ## Telemetry
+
+  Besides the claim events above, the finish emits (measurement `%{duration: d}`
+  in native time units, metadata with `queue`, `job_id`, `worker`, `state`,
+  `attempt`, `duration` and `node`):
+
+    * Completed: `[:kathikon, :job, :completed]`, then `[:kathikon, :job, :stop]`
+      with `result: :ok` in the metadata.
+    * Deferred: `[:kathikon, :job, :sleep]`.
+    * Discarded: `[:kathikon, :job, :discard]`.
+    * Failed and scheduled for retry: `[:kathikon, :job, :retried]` and
+      `[:kathikon, :job, :retry]`.
+    * Failed and out of attempts: `[:kathikon, :job, :dead]` and
+      `[:kathikon, :job, :failed]`.
+
+  ## Example
+
+  A worker that returns each kind of result, selected by its args:
+
+      defmodule MyApp.OutcomeWorker do
+        use Kathikon.Worker
+
+        @impl true
+        def perform(%Kathikon.Job{args: %{"outcome" => outcome}}) do
+          case outcome do
+            "ok" -> :ok
+            "value" -> {:ok, %{rows: 3}}
+            "sleep" -> {:sleep, 60}
+            "bad_sleep" -> {:sleep, 0}
+            "discard" -> {:discard, :not_needed}
+            "retry" -> {:retry, :busy}
+            "error" -> {:error, :boom}
+            "raise" -> raise "boom"
+            "throw" -> throw(:ball)
+            "exit" -> exit(:shutdown)
+          end
+        end
+      end
+
+  With the default `max_attempts` of 20, a job with `"outcome" => "error"`
+  fails on the first attempt, becomes `:retryable` and runs again after 5
+  seconds. A job with `"outcome" => "discard"` becomes `:discarded` at once.
+
+  See `docs/job_lifecycle.md` and `docs/guides/retries-and-errors.md`.
   """
 
   use GenServer
@@ -11,6 +122,7 @@ defmodule Kathikon.Dispatcher do
 
   @poll_message :poll
 
+  @doc false
   def start_link(opts) do
     queue = Keyword.fetch!(opts, :queue)
     GenServer.start_link(__MODULE__, opts, name: via(queue))
@@ -159,23 +271,30 @@ defmodule Kathikon.Dispatcher do
       {:sleep, seconds} when is_integer(seconds) and seconds > 0 ->
         defer_job(storage, job, seconds, metadata, duration)
 
-      {:sleep, invalid} ->
-        storage.fail_job(job.id, {:invalid_sleep, invalid}, metadata)
-        |> emit_failure(metadata, duration)
-
       {:discard, reason} ->
         storage.discard_job(job.id, reason, metadata)
         |> emit_discard(metadata, duration)
 
-      {:retry, reason} ->
-        storage.fail_job(job.id, reason, Map.put(metadata, :force_retry, true))
-        |> emit_retry(metadata, duration)
-
-      {:error, reason} ->
-        storage.fail_job(job.id, reason, metadata)
-        |> emit_failure(metadata, duration)
+      failure ->
+        persist_failure(storage, job, failure, metadata, duration)
     end
   end
+
+  defp persist_failure(storage, job, {:retry, reason}, metadata, duration) do
+    storage.fail_job(job.id, reason, Map.put(metadata, :force_retry, true))
+    |> emit_retry(metadata, duration)
+  end
+
+  defp persist_failure(storage, job, failure, metadata, duration) do
+    storage.fail_job(job.id, failure_reason(failure), metadata)
+    |> emit_failure(metadata, duration)
+  end
+
+  defp failure_reason({:error, reason}), do: reason
+  defp failure_reason({:sleep, invalid}), do: {:invalid_sleep, invalid}
+  # Any return outside the documented set fails the job instead of crashing
+  # the dispatcher.
+  defp failure_reason(other), do: {:invalid_return, other}
 
   defp defer_job(storage, job, seconds, metadata, duration) do
     at = DateTime.add(DateTime.utc_now(), seconds, :second)

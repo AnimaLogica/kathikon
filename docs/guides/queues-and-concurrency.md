@@ -1,6 +1,6 @@
 # Queues and concurrency
 
-Each queue has its own **dispatcher** process that claims jobs from Mnesia and runs them with bounded concurrency.
+Each queue has its own dispatcher process. The dispatcher claims jobs from the storage backend and runs them with a bound on how many run at once.
 
 ## Configuring queues
 
@@ -14,7 +14,7 @@ config :kathikon,
   ]
 ```
 
-On application start, `Kathikon.Queue.start_configured/0` starts a dispatcher for each configured queue.
+At startup Kathikon starts one dispatcher for each configured queue. The only queue option is `:concurrency`, the most jobs the queue runs at once on this node. It defaults to `10`.
 
 ## Enqueueing to a specific queue
 
@@ -25,53 +25,68 @@ On application start, `Kathikon.Queue.start_configured/0` starts a dispatcher fo
   )
 ```
 
-`Kathikon.insert/3` calls `Kathikon.Queue.ensure_started/1`, so dispatchers for ad-hoc queues are started on first insert even if not listed in config (they get default concurrency `10`).
+`Kathikon.insert/3` starts a dispatcher for the queue if none is running, so a queue that is not in the configuration works. It gets the default concurrency of `10`.
 
-## Starting a queue manually
+## Starting a queue by hand
 
 ```elixir
 :ok = Kathikon.start_queue(:reports)
 ```
 
-Useful when adding queues at runtime before Phase 3 dynamic queue management.
+This does nothing when the queue's dispatcher already runs, and when `dispatch: false` is set.
 
-## How concurrency works
+## How a dispatcher works
 
-Each dispatcher:
+Every `poll_interval` milliseconds (default `200`) a dispatcher:
 
-1. Polls Mnesia every `poll_interval` ms (default `200`)
-2. Atomically **claims** up to `concurrency - running` jobs
-3. Spawns a `Task` per job to call `worker.perform/1`
-4. Updates job state when the task finishes
+1. Does nothing if the queue is paused.
+2. Works out the free slots: `concurrency` minus the jobs it is running.
+3. Claims up to that many ready jobs in one atomic step. Each job goes to `:running`, and no two dispatchers get the same job.
+4. Starts a separate process for each job, which calls `perform/1`.
+5. Writes the outcome to storage when `perform/1` returns.
 
 ```elixir
-# Two thumbnail jobs can run in parallel; a third waits
+# Two thumbnail jobs run in parallel and a third waits.
 config :kathikon,
   queues: [thumbnails: [concurrency: 2]]
 ```
 
-## Claim ordering
+Concurrency is per node. Two nodes that share a PostgreSQL backend can each run `concurrency` jobs of the same queue.
 
-When multiple jobs are available on the same queue:
+## Claim order
 
-1. Higher `priority` first
-2. Earlier `available_at` as tiebreaker
+Among the available jobs of a queue, a dispatcher claims:
+
+1. The highest `priority` first.
+2. The oldest `available_at` among equal priorities.
 
 ```elixir
-Kathikon.insert(Worker, %{}, priority: 10)  # claimed before priority: 1
+Kathikon.insert(MyWorker, %{}, priority: 10)  # claimed before priority: 1
 ```
 
 See [Scheduling](scheduling.md) for priority with scheduled jobs.
 
+## Pausing a queue
+
+```elixir
+:ok = Kathikon.pause_queue(:emails)
+Kathikon.queue_status(:emails)   # %{queue: :emails, paused: true}
+:ok = Kathikon.resume_queue(:emails)
+```
+
+A paused queue claims no new jobs. Running jobs finish, and inserts still work. The pause is held in memory on one node. It is lost when Kathikon restarts and does not reach other nodes.
+
+## Nodes that only enqueue
+
+With `config :kathikon, dispatch: false` a node starts no dispatchers. It can insert jobs but never claims them. Use it for scripts and web nodes that share a PostgreSQL backend with worker nodes. See the [Ecto backend guide](ecto-backend.md).
+
 ## Isolation between queues
 
-Queues are **failure domains**:
+- A dispatcher that crashes is restarted by its supervisor. Other queues are not affected.
+- Slow work in `:thumbnails` does not delay `:emails`.
+- Each queue has its own concurrency limit.
 
-- A crashed dispatcher restarts via `DynamicSupervisor` without affecting other queues
-- Slow work on `:thumbnails` does not block `:emails`
-- Each queue has independent concurrency limits
-
-## Registry lookup
+## Finding a dispatcher
 
 Dispatchers register as `{:dispatcher, queue_name}` in `Kathikon.Registry`:
 
@@ -81,6 +96,6 @@ GenServer.whereis({:via, Registry, {Kathikon.Registry, {:dispatcher, :emails}}})
 
 ## Related
 
-- `Kathikon.Config.concurrency/1`, `queue_names/0`
-- [Module reference: Kathikon.Queue](../reference/modules.md#kathikonqueue)
-- [Module reference: Kathikon.Dispatcher](../reference/modules.md#kathikondispatcher)
+- `Kathikon.Config.concurrency/1` and `Kathikon.Config.queue_names/0`
+- `Kathikon.Queue`
+- `Kathikon.Dispatcher`

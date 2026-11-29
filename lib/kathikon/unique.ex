@@ -1,7 +1,33 @@
 defmodule Kathikon.Unique do
-  @moduledoc false
+  @moduledoc """
+  Uniqueness types and fingerprints.
+
+  Application code sets uniqueness with `unique:` on `use Kathikon.Worker` or
+  `Kathikon.insert/3`; see `Kathikon.insert/3` for the options. This module is
+  public for two uses:
+
+    * `default_criteria/1`, to name the default criteria explicitly in an
+      insert-level `unique:` that should not inherit the worker's criteria
+    * the `t:prepared/0` type and `prepare/2`, for storage backend authors.
+      A backend's `insert_unique/2` receives a `t:prepared/0` map.
+
+  ## Fingerprints
+
+  The fingerprint is the SHA-256 of `:erlang.term_to_binary({worker, term},
+  [:deterministic])`, hex encoded, where `term` is the criteria's return value.
+  Deterministic encoding is stable within one OTP release and identical on
+  OTP 27, 28 and 29. A future OTP release may change it; jobs inserted before
+  such a change do not coalesce with jobs inserted after it.
+
+  ## Examples
+
+      Kathikon.insert(MyApp.MediaWorker, args,
+        unique: [period: 5, criteria: &Kathikon.Unique.default_criteria/1]
+      )
+  """
 
   alias Kathikon.Job
+  alias Kathikon.Job.StateMachine
 
   # Oban's `:successful` intent: in-flight jobs and completed jobs block a
   # duplicate. Jobs that gave up (`:failed`, `:dead`) and jobs that were
@@ -17,9 +43,15 @@ defmodule Kathikon.Unique do
   ]
 
   @removed_options [:keys, :by]
+  @allowed_options [:period, :criteria, :timestamp, :states, :on_conflict]
 
+  @typedoc "A function of the built job, or a `{module, function}` pair called with the job."
   @type criteria :: (Job.t() -> term()) | {module(), atom()}
+
+  @typedoc "The job timestamp that `period` is measured from."
   @type timestamp :: :inserted_at | :scheduled_at
+
+  @typedoc "Seconds a matching job blocks a duplicate, or `:infinity`."
   @type period :: pos_integer() | :infinity
 
   @typedoc "Resolved uniqueness options, before the fingerprint is computed."
@@ -31,7 +63,18 @@ defmodule Kathikon.Unique do
           on_conflict: :coalesce | :error
         }
 
-  @typedoc "What storage receives: no user code, just the precomputed fingerprint."
+  @typedoc """
+  What a storage backend receives in `insert_unique/2` and in the
+  `:unique_opts` of `insert_jobs/2`. No user code: the fingerprint is already
+  computed.
+
+    * `fingerprint` — hex SHA-256 of the worker and the criteria's return value
+    * `period` — seconds, or `:infinity`
+    * `timestamp` — the job field `period` is measured from
+    * `states` — job states that count as a conflict
+    * `on_conflict` — `:coalesce` returns the existing job; `:error` returns
+      `{:error, :unique}`
+  """
   @type prepared :: %{
           fingerprint: String.t(),
           period: period(),
@@ -45,33 +88,56 @@ defmodule Kathikon.Unique do
   def resolve(worker, opts) when is_atom(worker) and is_list(opts) do
     case Keyword.fetch(opts, :unique) do
       {:ok, false} -> false
-      {:ok, unique} when is_list(unique) -> normalize!(unique)
+      {:ok, nil} -> from_worker(worker)
+      {:ok, unique} when is_list(unique) -> merge_over_worker(worker, unique)
+      {:ok, other} -> raise_not_a_list!(other)
       :error -> from_worker(worker)
     end
+  end
+
+  # Insert-level options are merged over the worker's raw options, so a
+  # partial override such as `unique: [period: 5]` keeps the worker's criteria.
+  defp merge_over_worker(worker, unique) do
+    worker
+    |> raw_worker_unique()
+    |> Keyword.merge(unique)
+    |> normalize!()
   end
 
   @doc false
   @spec from_worker(module()) :: false | t()
   def from_worker(worker) when is_atom(worker) do
+    case raw_worker_unique(worker) do
+      [] -> false
+      unique -> normalize!(unique)
+    end
+  end
+
+  # The worker's `unique_opts/0` as a list, or `[]` when it has none.
+  defp raw_worker_unique(worker) do
     _ = Code.ensure_loaded(worker)
 
-    if function_exported?(worker, :unique_opts, 0) do
-      case worker.unique_opts() do
-        nil -> false
-        false -> false
-        unique when is_list(unique) -> normalize!(unique)
-      end
-    else
-      false
+    unique = if function_exported?(worker, :unique_opts, 0), do: worker.unique_opts()
+
+    case unique do
+      unique when is_list(unique) -> unique
+      unique when unique in [nil, false] -> []
+      other -> raise_not_a_list!(other)
     end
+  end
+
+  @spec raise_not_a_list!(term()) :: no_return()
+  defp raise_not_a_list!(other) do
+    raise ArgumentError, "unique must be a keyword list or false, got: #{inspect(other)}"
   end
 
   @doc false
   @spec normalize!(keyword()) :: t()
   def normalize!(opts) when is_list(opts) do
     reject_removed_options!(opts)
+    reject_unknown_options!(opts)
 
-    period = Keyword.fetch!(opts, :period)
+    period = fetch_period!(opts)
     timestamp = Keyword.get(opts, :timestamp, :inserted_at)
     states = normalize_states!(Keyword.get(opts, :states, :successful))
     criteria = Keyword.get(opts, :criteria, {__MODULE__, :default_criteria})
@@ -93,7 +159,14 @@ defmodule Kathikon.Unique do
 
   @doc """
   Default criteria when `unique:` omits `:criteria`: the queue and the args.
+
   The worker module is always hashed on top of this.
+
+  ## Examples
+
+      job = Kathikon.Job.build(MyApp.Worker, %{"id" => 1}, queue: :media)
+      Kathikon.Unique.default_criteria(job)
+      #=> {:media, %{"id" => 1}}
   """
   @spec default_criteria(Job.t()) :: {atom(), map()}
   def default_criteria(%Job{queue: queue, args: args}), do: {queue, args}
@@ -101,9 +174,23 @@ defmodule Kathikon.Unique do
   @doc """
   Computes the fingerprint for `job` and returns the map storage needs.
 
-  Runs any user `:criteria` function here, in the caller, so it never executes
-  inside a storage transaction. Exceptions, throws and exits from that function
-  become `{:error, {:unique_key_failed, reason}}`.
+  `unique` is `false` or resolved options (`t:t/0`). Runs any user `:criteria`
+  function here, in the caller, so it never executes inside a storage
+  transaction.
+
+  ## Return values
+
+    * `{:ok, false}` — uniqueness is off
+    * `{:ok, prepared}` — a `t:prepared/0` map for the backend
+    * `{:error, {:unique_key_failed, reason}}` — the criteria raised (`reason`
+      is the exception), threw or exited (`reason` is `{kind, value}`)
+
+  ## Examples
+
+      {:ok, false} = Kathikon.Unique.prepare(job, false)
+
+      {:ok, %{fingerprint: "3373c6a7…", period: 60, on_conflict: :coalesce}} =
+        Kathikon.Unique.prepare(job, resolved)
   """
   @spec prepare(Job.t(), false | t()) ::
           {:ok, false | prepared()} | {:error, {:unique_key_failed, term()}}
@@ -165,8 +252,40 @@ defmodule Kathikon.Unique do
     end)
   end
 
+  defp reject_unknown_options!(opts) do
+    case Enum.reject(Keyword.keys(opts), &(&1 in @allowed_options)) do
+      [] ->
+        :ok
+
+      unknown ->
+        raise ArgumentError,
+              "unknown unique options #{inspect(Enum.uniq(unknown))}; " <>
+                "allowed: #{inspect(@allowed_options)}"
+    end
+  end
+
+  defp fetch_period!(opts) do
+    case Keyword.fetch(opts, :period) do
+      {:ok, period} -> period
+      :error -> raise ArgumentError, "unique :period is required"
+    end
+  end
+
   defp normalize_states!(:successful), do: @successful_states
-  defp normalize_states!(states) when is_list(states) and states != [], do: states
+
+  defp normalize_states!(states) when is_list(states) and states != [] do
+    known = StateMachine.states()
+
+    case Enum.reject(states, &(&1 in known)) do
+      [] ->
+        states
+
+      unknown ->
+        raise ArgumentError,
+              "unique :states contains unknown states #{inspect(unknown)}; " <>
+                "known states: #{inspect(Enum.sort(known))}"
+    end
+  end
 
   defp normalize_states!(other) do
     raise ArgumentError,

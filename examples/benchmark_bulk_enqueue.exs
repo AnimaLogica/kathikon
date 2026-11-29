@@ -3,9 +3,14 @@
 #      mix run examples/benchmark_bulk_enqueue.exs -- 1000 5000
 #      mix run examples/benchmark_bulk_enqueue.exs -- disc
 #      mix run examples/benchmark_bulk_enqueue.exs -- disc 1000 5000
+#      mix run examples/benchmark_bulk_enqueue.exs -- many-only 200000
+#
+# `many-only` skips insert/3, which takes minutes at 200,000 jobs. A large
+# count checks that insert_many/2 time grows linearly with the batch size.
 
 args = Enum.reject(System.argv(), &(&1 == "--"))
 copies = if "disc" in args, do: :disc, else: :ram
+many_only? = "many-only" in args
 
 # mix run starts the application before this script. Stop it so the copy
 # type and, for disc, the schema directory are in place before setup.
@@ -103,33 +108,27 @@ cell = fn microseconds, count ->
   "#{ms} #{String.pad_leading(Integer.to_string(rate), 6)}/s"
 end
 
-header =
-  Enum.map_join(
-    ["jobs", "insert/3", "insert_many", "history: true", "speedup"],
-    "  ",
-    &String.pad_leading(&1, 20)
-  )
+columns =
+  if many_only?,
+    do: ["jobs", "insert_many", "history: true"],
+    else: ["jobs", "insert/3", "insert_many", "history: true", "speedup"]
 
-IO.puts(header)
+IO.puts(Enum.map_join(columns, "  ", &String.pad_leading(&1, 20)))
 
 Enum.each(counts, fn count ->
-  single = time_insert.(count)
   many = time_many.(count, [])
   with_history = time_many.(count, history: true)
-  speedup = :io_lib.format("~8.1fx", [single / many]) |> IO.iodata_to_binary()
 
-  IO.puts(
-    Enum.join(
-      [
-        String.pad_leading(Integer.to_string(count), 20),
-        String.pad_leading(cell.(single, count), 20),
-        String.pad_leading(cell.(many, count), 20),
-        String.pad_leading(cell.(with_history, count), 20),
-        String.pad_leading(speedup, 20)
-      ],
-      "  "
-    )
-  )
+  cells =
+    if many_only? do
+      [cell.(many, count), cell.(with_history, count)]
+    else
+      single = time_insert.(count)
+      speedup = :io_lib.format("~8.1fx", [single / many]) |> IO.iodata_to_binary()
+      [cell.(single, count), cell.(many, count), cell.(with_history, count), speedup]
+    end
+
+  IO.puts(Enum.map_join([Integer.to_string(count) | cells], "  ", &String.pad_leading(&1, 20)))
 end)
 
 :ok = Kathikon.Storage.clear_jobs!()

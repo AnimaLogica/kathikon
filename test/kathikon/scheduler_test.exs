@@ -1,7 +1,7 @@
 defmodule Kathikon.SchedulerTest do
   use ExUnit.Case, async: false
 
-  alias Kathikon.{Job, Scheduler, Storage}
+  alias Kathikon.{Scheduler, Storage}
   alias Kathikon.Scheduler.Quantum
 
   setup do

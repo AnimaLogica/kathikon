@@ -1,10 +1,10 @@
 # Batches
 
-Fan-out/fan-in without blocking a BEAM process.
+A parent job starts child jobs and a continuation job runs after they finish, without a process waiting for them.
 
 ## Pattern
 
-1. Parent job runs (e.g. large query, or a crawler discovering links)
+1. A parent job runs, for example a large query or a crawler that discovers links.
 2. `Kathikon.Batch.start/3` enqueues a known child list, or `open/2` + `append/2` streams children as they are discovered
 3. `close/1` (included in `start/3`) moves the parent to `:waiting_for_children`
 4. Each child completion updates batch counters
@@ -39,6 +39,6 @@ Kathikon.Batch.results(batch_id)
 Kathikon.Batch.retry_failed(batch_id)
 ```
 
-## Why not block the parent process?
+## Why the parent does not wait in a process
 
-Blocking would tie up dispatcher concurrency and lose durability on crash. Persisted `:waiting_for_children` survives restarts; continuation jobs keep the workflow explicit.
+A waiting process would hold a dispatcher slot and be lost on a crash. The parent instead moves to `:waiting_for_children`, which is stored and survives a restart, and the continuation job makes the next step explicit.

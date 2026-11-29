@@ -1,0 +1,296 @@
+defmodule Kathikon.Storage.EctoTest do
+  use ExUnit.Case, async: false
+
+  alias Kathikon.{Config, Job, Storage, Unique}
+  alias Kathikon.Storage.Ecto, as: EctoStorage
+  alias Kathikon.TestRepo
+  alias Kathikon.Workers.SuccessWorker
+
+  @moduletag :ecto
+  # Drops tables and holds row locks, so it cannot share a database with live dispatchers.
+  @moduletag :ecto_isolated
+
+  setup do
+    EctoStorage.setup()
+    EctoStorage.clear_jobs!()
+    Storage.set_test_backend!(EctoStorage)
+    :ok
+  end
+
+  defp prepare(job) do
+    unique = Unique.resolve(SuccessWorker, unique: [period: 60])
+    elem(Unique.prepare(job, unique), 1)
+  end
+
+  describe "configuration" do
+    test "repo!/0 raises a helpful error when no repo is configured" do
+      previous = Application.get_env(:kathikon, :repo)
+      Application.delete_env(:kathikon, :repo)
+      on_exit(fn -> Application.put_env(:kathikon, :repo, previous) end)
+
+      assert_raise ArgumentError, ~r/config :kathikon, repo: MyApp.Repo/, fn ->
+        Config.repo!()
+      end
+
+      assert Config.repo() == nil
+    end
+
+    test "repo!/0 returns the configured repo" do
+      assert Config.repo!() == TestRepo
+      assert Config.repo() == TestRepo
+    end
+
+    test "autostart? is on unless disabled" do
+      previous = Application.get_env(:kathikon, :autostart, :unset)
+
+      on_exit(fn ->
+        if previous == :unset,
+          do: Application.delete_env(:kathikon, :autostart),
+          else: Application.put_env(:kathikon, :autostart, previous)
+      end)
+
+      Application.delete_env(:kathikon, :autostart)
+      assert Config.autostart?()
+
+      Application.put_env(:kathikon, :autostart, false)
+      refute Config.autostart?()
+    end
+
+    test "Kathikon.child_spec/1 supervises the runtime" do
+      assert %{id: Kathikon, type: :supervisor, start: {Kathikon.Runtime, :start_link, [[]]}} =
+               Kathikon.child_spec([])
+    end
+  end
+
+  describe "setup" do
+    test "reports missing tables with the migration to run" do
+      TestRepo.query!("ALTER TABLE kathikon_jobs RENAME TO kathikon_jobs_hidden")
+
+      try do
+        error = assert_raise RuntimeError, fn -> EctoStorage.setup() end
+        assert error.message =~ "Kathikon.Storage.Ecto.Migration.up/0"
+      after
+        TestRepo.query!("ALTER TABLE kathikon_jobs_hidden RENAME TO kathikon_jobs")
+      end
+    end
+
+    test "reports a repo that is not running" do
+      previous = Application.get_env(:kathikon, :repo)
+      Application.put_env(:kathikon, :repo, Kathikon.NotARunningRepo)
+      on_exit(fn -> Application.put_env(:kathikon, :repo, previous) end)
+
+      error = assert_raise ArgumentError, fn -> EctoStorage.setup() end
+      assert error.message =~ "autostart: false"
+    end
+
+    test "reset!/0 empties every table and keeps the schema" do
+      {:ok, job} = Storage.insert(Job.build(SuccessWorker, %{}, []))
+      assert {:ok, _} = Storage.fetch(job.id)
+
+      assert :ok = EctoStorage.reset!()
+      assert {:error, :not_found} = Storage.fetch(job.id)
+      assert :ok = EctoStorage.setup()
+    end
+  end
+
+  describe "migration" do
+    test "down drops the tables and up recreates them" do
+      run = fn direction ->
+        Ecto.Migrator.run(TestRepo, [{1, Kathikon.Test.EctoMigration}], direction,
+          all: true,
+          log: false
+        )
+      end
+
+      assert [1] = run.(:down)
+
+      assert {:error, %{postgres: %{code: :undefined_table}}} =
+               TestRepo.query("SELECT 1 FROM kathikon_jobs")
+
+      assert [1] = run.(:up)
+      assert {:ok, _} = TestRepo.query("SELECT 1 FROM kathikon_jobs")
+      assert {:ok, _} = TestRepo.query("SELECT 1 FROM kathikon_history")
+      assert {:ok, _} = TestRepo.query("SELECT 1 FROM kathikon_batches")
+      assert {:ok, _} = TestRepo.query("SELECT 1 FROM kathikon_schedules")
+    end
+
+    test "creates the claim and uniqueness indexes" do
+      {:ok, %{rows: rows}} =
+        TestRepo.query("SELECT indexname FROM pg_indexes WHERE tablename = 'kathikon_jobs'")
+
+      names = List.flatten(rows)
+      assert "kathikon_jobs_claim_index" in names
+      assert "kathikon_jobs_unique_index" in names
+    end
+  end
+
+  describe "bulk insert" do
+    test "inserts more rows than fit in one statement" do
+      jobs = for n <- 1..4_500, do: Job.build(SuccessWorker, %{"n" => n}, [])
+
+      assert {:ok, %{ids: ids, errors: []}} = Storage.insert_jobs(jobs, chunk_size: 5_000)
+      assert length(ids) == 4_500
+      assert {:ok, %{total: 4_500}} = Storage.list_jobs_page(limit: 1)
+    end
+
+    test "rejects a non-positive chunk size" do
+      assert {:error, _} = Storage.insert_jobs([Job.build(SuccessWorker, %{}, [])], chunk_size: 0)
+    end
+
+    test "overlapping unique chunks inserted concurrently neither deadlock nor duplicate" do
+      keys = for k <- 1..20, do: %{"k" => k}
+
+      insert_all = fn order ->
+        jobs = Enum.map(order, &Job.build(SuccessWorker, &1, []))
+
+        EctoStorage.insert_jobs(jobs, unique_opts: Enum.map(jobs, &prepare/1), chunk_size: 20)
+      end
+
+      results =
+        [keys, Enum.reverse(keys), Enum.shuffle(keys), Enum.shuffle(keys)]
+        |> Task.async_stream(insert_all, timeout: 30_000)
+        |> Enum.map(fn {:ok, result} -> result end)
+
+      assert Enum.all?(results, &match?({:ok, %{errors: []}}, &1))
+      assert length(Storage.all()) == 20
+    end
+  end
+
+  describe "locking" do
+    test "unique inserts of different jobs do not block each other" do
+      tasks =
+        for k <- 1..10 do
+          Task.async(fn ->
+            job = Job.build(SuccessWorker, %{"k" => k}, [])
+            EctoStorage.insert_unique(job, prepare(job))
+          end)
+        end
+
+      assert Enum.all?(Task.await_many(tasks, 15_000), &match?({:ok, _}, &1))
+      assert length(Storage.all()) == 10
+    end
+
+    test "a claim skips rows another transaction holds locked" do
+      {:ok, held} = Storage.insert(Job.build(SuccessWorker, %{"held" => true}, priority: 9))
+      {:ok, free} = Storage.insert(Job.build(SuccessWorker, %{"held" => false}, []))
+      parent = self()
+
+      locker =
+        Task.async(fn ->
+          TestRepo.transaction(fn ->
+            TestRepo.query!("SELECT id FROM kathikon_jobs WHERE id = $1 FOR UPDATE", [held.id])
+            send(parent, :locked)
+
+            receive do
+              :release -> :ok
+            end
+          end)
+        end)
+
+      assert_receive :locked, 5_000
+
+      claimant = %{node: node(), pid: "t", claimed_at: DateTime.utc_now(), dispatcher_id: self()}
+      assert {:ok, [claimed]} = EctoStorage.claim_available_jobs(:default, 5, claimant)
+      assert claimed.id == free.id
+
+      send(locker.pid, :release)
+      assert {:ok, :ok} = Task.await(locker)
+    end
+  end
+
+  describe "unique fingerprint lifetime" do
+    @retention_ms :timer.hours(1)
+
+    setup do
+      previous = Application.fetch_env(:kathikon, :retention_period)
+      Application.put_env(:kathikon, :retention_period, @retention_ms)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:kathikon, :retention_period, value)
+          :error -> Application.delete_env(:kathikon, :retention_period)
+        end
+      end)
+    end
+
+    defp insert_unique!(args, unique_opts) do
+      job = Job.build(SuccessWorker, args, [])
+      unique = Unique.resolve(SuccessWorker, unique: unique_opts)
+      {:ok, inserted} = EctoStorage.insert_unique(job, elem(Unique.prepare(job, unique), 1))
+      inserted
+    end
+
+    # Moves a job to `state` with `failed_at` `seconds_ago` in the past.
+    defp give_up!(job, state, seconds_ago) do
+      {:ok, current} = Storage.fetch(job.id)
+      failed_at = DateTime.add(DateTime.utc_now(), -seconds_ago, :second)
+      {:ok, _} = Storage.update(%{current | state: state, failed_at: failed_at})
+      failed_at
+    end
+
+    defp row(id) do
+      sql = "SELECT unique_fingerprint, finished_at FROM kathikon_jobs WHERE id = $1"
+      %{rows: [[fingerprint, finished_at]]} = TestRepo.query!(sql, [id])
+      {fingerprint, finished_at}
+    end
+
+    test "finished_at of a failed or dead job is its failure time" do
+      job = insert_unique!(%{"k" => 1}, period: 60)
+      failed_at = give_up!(job, :dead, 600)
+
+      {_fingerprint, finished_at} = row(job.id)
+      assert NaiveDateTime.compare(finished_at, DateTime.to_naive(failed_at)) == :eq
+    end
+
+    test "clear_unique_index/1 frees the fingerprint of old failed and dead jobs and keeps the jobs" do
+      old_failed = insert_unique!(%{"k" => 2}, period: 60)
+      old_dead = insert_unique!(%{"k" => 3}, period: 60)
+      recent_dead = insert_unique!(%{"k" => 4}, period: 60)
+      live = insert_unique!(%{"k" => 5}, period: 60)
+
+      give_up!(old_failed, :failed, 7200)
+      give_up!(old_dead, :dead, 7200)
+      give_up!(recent_dead, :dead, 10)
+
+      cutoff = DateTime.add(DateTime.utc_now(), -3600, :second)
+      assert EctoStorage.clear_unique_index(cutoff) == 2
+
+      assert {nil, _} = row(old_failed.id)
+      assert {nil, _} = row(old_dead.id)
+      assert {fingerprint, _} = row(recent_dead.id)
+      assert is_binary(fingerprint)
+      assert {fingerprint, _} = row(live.id)
+      assert is_binary(fingerprint)
+
+      for job <- [old_failed, old_dead, recent_dead, live] do
+        assert {:ok, _} = Storage.fetch(job.id)
+      end
+
+      # Nothing left to clear.
+      assert EctoStorage.clear_unique_index(cutoff) == 0
+    end
+
+    test "an insert drops the fingerprint of a dead job older than the retention period" do
+      unique = [period: :infinity, states: [:dead]]
+      first = insert_unique!(%{"k" => 6}, unique)
+      give_up!(first, :dead, 7200)
+
+      second = insert_unique!(%{"k" => 6}, unique)
+
+      assert second.id != first.id
+      assert {nil, _} = row(first.id)
+      assert {fingerprint, _} = row(second.id)
+      assert is_binary(fingerprint)
+    end
+
+    test "a dead job inside the retention period still blocks a matching insert" do
+      unique = [period: :infinity, states: [:dead]]
+      first = insert_unique!(%{"k" => 7}, unique)
+      give_up!(first, :dead, 10)
+
+      assert insert_unique!(%{"k" => 7}, unique).id == first.id
+      assert {fingerprint, _} = row(first.id)
+      assert is_binary(fingerprint)
+    end
+  end
+end

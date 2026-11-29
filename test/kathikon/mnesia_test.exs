@@ -47,6 +47,8 @@ end
 defmodule Kathikon.Storage.Mnesia.SetupTest do
   use ExUnit.Case, async: false
 
+  @moduletag :mnesia_only
+
   alias Kathikon.{Job, Storage}
   alias Kathikon.Storage.Mnesia
 

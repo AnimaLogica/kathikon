@@ -1,6 +1,6 @@
 # Reporting
 
-`Kathikon.Report` provides simple scans over stored jobs.
+`Kathikon.Report` summarizes the stored jobs.
 
 ```elixir
 Kathikon.Report.queue_summary()
@@ -13,4 +13,4 @@ Kathikon.Report.latency()
 
 ## Performance
 
-The initial implementation reads all jobs from Mnesia per call — fine for development and moderate volumes. For large deployments, export telemetry or add indexed aggregates in a future release.
+Each call reads every job from storage and counts in memory. That suits development and moderate volumes. For a large job table, use the telemetry events instead. See [Telemetry](guides/telemetry-and-observability.md).

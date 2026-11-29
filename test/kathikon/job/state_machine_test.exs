@@ -19,10 +19,12 @@ defmodule Kathikon.Job.StateMachineTest do
              StateMachine.transition(:dead, :available)
   end
 
-  test "terminal states have no outbound transitions" do
+  test "terminal states have no outbound transitions except dead to discarded" do
     assert StateMachine.terminal?(:completed)
     assert StateMachine.terminal?(:dead)
     assert StateMachine.reachable_from(:completed) == []
+    assert StateMachine.reachable_from(:dead) == [:discarded]
+    assert :ok = StateMachine.transition(:dead, :discarded)
   end
 
   test "normalizes executing to running" do

@@ -112,6 +112,17 @@ defmodule Kathikon.IntegrationTest do
     assert dead.attempts == 2
   end
 
+  test "an undocumented worker return leaves the job retryable with the error recorded" do
+    dispatcher = TestSupport.dispatcher_pid(@queue)
+
+    {:ok, job} =
+      Kathikon.insert(Kathikon.Workers.InvalidReturnWorker, %{}, queue: @queue, max_attempts: 5)
+
+    assert {:ok, retryable} = TestSupport.await_state(job.id, :retryable)
+    assert retryable.last_error =~ "invalid_return"
+    assert TestSupport.dispatcher_pid(@queue) == dispatcher
+  end
+
   test "cancel removes a pending job from execution" do
     future = DateTime.add(DateTime.utc_now(), 3600, :second)
 
@@ -135,6 +146,10 @@ defmodule Kathikon.IntegrationTest do
   test "higher priority jobs run first" do
     TestSupport.reset_order!()
     TestSupport.stop_dispatcher(:priority)
+    # The first insert restarts the dispatcher. Keep the queue paused until both
+    # jobs exist, or it can claim `low` before `high` is inserted.
+    :ok = Kathikon.pause_queue(:priority)
+    on_exit(fn -> Kathikon.resume_queue(:priority) end)
     past = DateTime.add(DateTime.utc_now(), -1, :second)
 
     {:ok, low} =
@@ -153,6 +168,7 @@ defmodule Kathikon.IntegrationTest do
 
     [{pid, _}] = Registry.lookup(Kathikon.Registry, {:dispatcher, :priority})
     assert :sys.get_state(pid).concurrency == 1
+    :ok = Kathikon.resume_queue(:priority)
 
     assert {:ok, _} = TestSupport.await_state(low.id, :completed, 10_000)
     assert {:ok, _} = TestSupport.await_state(high.id, :completed, 10_000)
@@ -183,6 +199,15 @@ defmodule Kathikon.IntegrationTest do
   test "pruner removes old terminal jobs" do
     {:ok, job} = Kathikon.insert(Kathikon.Workers.SuccessWorker, %{}, queue: @queue)
     assert {:ok, _} = TestSupport.await_state(job.id, :completed)
+
+    previous = Application.fetch_env(:kathikon, :retention_period)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:kathikon, :retention_period, value)
+        :error -> Application.delete_env(:kathikon, :retention_period)
+      end
+    end)
 
     Application.put_env(:kathikon, :retention_period, 0)
     send(Kathikon.Pruner, :tick)

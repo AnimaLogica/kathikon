@@ -1,37 +1,43 @@
 # Storage and embedding
 
-Kathikon persists jobs in **Mnesia** via `Kathikon.Storage` and `Kathikon.Storage.Mnesia`.
+Kathikon keeps jobs in Mnesia by default, through `Kathikon.Storage` and `Kathikon.Storage.Mnesia`. For a shared PostgreSQL database, use `Kathikon.Storage.Ecto`. That backend needs a running repo, so you set `autostart: false` and start Kathikon yourself after the repo. See the [Ecto backend guide](ecto-backend.md).
 
 ## Automatic startup
 
-When Kathikon is a dependency, `Kathikon.Application` runs on boot:
+When Kathikon is a dependency, `Kathikon.Application` starts it on boot. It:
 
-1. `Kathikon.Storage.setup/0` — Mnesia schema + `:kathikon_jobs` table
-2. Starts Registry, Queue supervisor, Scheduler, Pruner
-3. `Kathikon.Queue.start_configured/0` — dispatchers for configured queues
+1. Calls `Kathikon.Storage.setup/0`. For Mnesia this creates the schema and tables. For Ecto it checks that the repo is running and the tables exist.
+2. Starts the registry, the queue supervisor, the queue pause control, the scheduler promoter and tick, and the pruner.
+3. Calls `Kathikon.Queue.start_configured/0` to start a dispatcher for each configured queue.
 
-No manual Mnesia setup is required in a standard Phoenix or Mix release.
+A standard Phoenix or Mix release needs no manual Mnesia setup.
+
+With `config :kathikon, autostart: false` the application starts nothing. Add `Kathikon` to your own supervision tree instead:
+
+```elixir
+children = [MyApp.Repo, Kathikon]
+```
+
+`Kathikon.child_spec/1` does the same work as the application.
 
 ## Manual embedding
 
-If you start Kathikon outside its application (scripts, Livebook, tests):
+To start Kathikon outside its application, in a script, a Livebook or a test:
 
 ```elixir
 Application.put_env(:kathikon, :mnesia_copies, :ram)
 
 {:ok, _} = Application.ensure_all_started(:kathikon)
-# or, without full app:
-:ok = Kathikon.Storage.setup()
 ```
 
 ## Livebook
 
-Livebook nodes are named but lack a Mnesia disc directory. Use RAM copies:
+A Livebook node is named but has no Mnesia disc directory, so use RAM copies:
 
 ```elixir
 Mix.install(
-  [{:kathikon, path: "..", env: :prod}],
-  config: [kathikon: [mnesia_copies: :ram, poll_interval: 150, ...]]
+  [{:kathikon, "~> 0.6.0"}],
+  config: [kathikon: [mnesia_copies: :ram, poll_interval: 150]]
 )
 ```
 
@@ -40,65 +46,62 @@ See the [interactive demo](../../livebooks/kathikon_demo.livemd).
 ## Test helpers
 
 ```elixir
-# Clear jobs between integration tests
+# Clear jobs between integration tests.
 :ok = Kathikon.Storage.clear_jobs!()
-
-# Facade tests (Kathikon.cancel/1, Kathikon.fetch/1) — mock scoped to the test process
-Kathikon.TestSupport.use_mock_storage!(context)
-
-# Runtime unit tests — inject storage at start_link/1
-{:ok, pid} =
-  Kathikon.Dispatcher.start_link(
-    queue: :test,
-    config: [concurrency: 1],
-    storage: Kathikon.Storage.Mock
-  )
-
-Mox.allow(Kathikon.Storage.Mock, self(), pid)
 ```
 
-Do **not** reconfigure the global `storage_backend` in tests.
-The application scheduler, pruner, and dispatchers always use Mnesia configured at boot.
-Mock tests start their own processes with `storage:` or scope mocks with `use_mock_storage!/1`.
+`clear_jobs!/0` and `reset!/0` are meant for tests. Do not call them in production.
 
-`clear_jobs!/0` and `reset!/0` are intended for tests — not public production APIs.
+Kathikon's own test suite uses Mox to replace the storage backend: `Kathikon.TestSupport.use_mock_storage!/1` scopes a mock to one test process, and a runtime process takes a `storage:` option at `start_link/1`. Both helpers live in `test/support` of the Kathikon repository and are not part of the package. To do the same, define a Mox mock for the `Kathikon.Storage` behaviour in your tests.
+
+Do not change the global `storage_backend` in tests. The scheduler, the pruner and the dispatchers use the backend that was configured when Kathikon started.
 
 ## Storage facade
 
-`Kathikon.Storage` delegates to a configurable backend:
+`Kathikon.Storage` calls the configured backend. These are the main functions:
 
 | Function | Purpose |
 |----------|---------|
-| `setup/0` | Bootstrap schema and tables |
-| `insert/1`, `update/1`, `fetch/1` | Job CRUD |
-| `claim/2` | Atomic claim for a queue |
-| `promote_scheduled/1` | Scheduler batch promotion |
+| `setup/0` | Create or check the schema and tables |
+| `insert/1`, `update/1`, `fetch/1` | Job reads and writes |
+| `claim/2`, `claim_job/2`, `claim_available_jobs/3` | Atomic claim of jobs |
+| `promote_scheduled/1` | Make due `:scheduled` jobs `:available` |
 | `prunable_jobs/1`, `delete/1` | Pruner support |
-| `all/0` | List all jobs |
+| `all/0` | List every job |
 
-Application code should use `Kathikon.insert/3` rather than calling `Storage` directly.
+Application code uses `Kathikon.insert/3` and the other `Kathikon` functions rather than `Kathikon.Storage`. The `Kathikon.Storage` moduledoc lists every callback and says which are optional.
 
-## Backend plug-in
+## Choosing a backend
 
 ```elixir
 config :kathikon, storage_backend: Kathikon.Storage.Mnesia
 ```
 
-The behaviour is `Kathikon.Storage`. v0.4.0 still ships one implementation (`Kathikon.Storage.Mnesia`), including chunked `insert_jobs/2`. Planned backends: Ecto in v0.6.0, MongoDB in v0.7.0, and SQS in v0.8.0. Those backends should implement `insert_jobs/2` with `insert_all`, bulk write, or `SendMessageBatch`.
+```elixir
+config :kathikon,
+  storage_backend: Kathikon.Storage.Ecto,
+  repo: MyApp.Repo,
+  autostart: false
+```
 
-## Tables
+Two backends ship: `Kathikon.Storage.Mnesia` (default) and `Kathikon.Storage.Ecto`. Both implement the optional `insert_jobs/2` callback that `insert_many/2` and `Kathikon.Batch.append/2` use for chunked writes. A third-party backend implements the `Kathikon.Storage` behaviour. A backend that skips `insert_jobs/2` gets one `insert/1` per plain job and one `insert_unique/2` per unique job. A backend without `insert_unique/2` returns `{:error, :unique_not_supported}` for a unique job.
+
+## Mnesia tables
 
 | Table | Contents |
 |-------|----------|
-| `:kathikon_jobs` | Job records (id, serialized `%Kathikon.Job{}`) |
-| `:kathikon_history` | Durable lifecycle events |
+| `:kathikon_jobs` | Job records, keyed by id |
+| `:kathikon_history` | Lifecycle events |
 | `:kathikon_batches` | Batch coordination records |
 | `:kathikon_schedules` | Built-in cron schedule registrations |
-| `:kathikon_unique` | Uniqueness fingerprint → job id (bag) |
+| `:kathikon_unique` | Uniqueness fingerprint to job id (a bag) |
 
-Queue configuration lives in `config :kathikon, queues:` (`Kathikon.Config`), not in Mnesia.
+The Ecto backend uses `kathikon_jobs`, `kathikon_history`, `kathikon_batches` and `kathikon_schedules` tables that your migration creates. See the [Ecto backend guide](ecto-backend.md).
+
+Queue configuration lives in `config :kathikon, queues:` (`Kathikon.Config`), not in storage.
 
 ## Related
 
-- [Configuration](configuration.md) — `mnesia_copies`, `storage_backend`
-- [Module reference: Kathikon.Storage](../reference/modules.md#kathikonstorage)
+- [Ecto backend](ecto-backend.md): PostgreSQL setup, migration and enqueueing from scripts
+- [Configuration](configuration.md): `mnesia_copies`, `storage_backend`, `repo`, `autostart` and `dispatch`
+- `Kathikon.Storage`

@@ -1,16 +1,108 @@
 defmodule Kathikon.Storage.Mnesia do
   @moduledoc """
-  Mnesia implementation of `Kathikon.Storage`.
+  Mnesia implementation of `Kathikon.Storage`. This is the default backend.
 
-  Tables:
+  Use it for a single node that wants no database and no migration. The tables live in
+  the Mnesia instance of the node that runs Kathikon, so another VM (a `mix run`
+  script, a second release) does not see the jobs. For a queue that several nodes or
+  processes share, use `Kathikon.Storage.Ecto`.
 
-    * `:kathikon_jobs` — job payloads
-    * `:kathikon_history` — durable lifecycle events
-    * `:kathikon_batches` — batch coordination records
-    * `:kathikon_schedules` — built-in scheduler registrations
-    * `:kathikon_unique` — uniqueness fingerprint → job id (bag)
+  The module implements every callback of `Kathikon.Storage`, optional ones included.
+  Functions that implement callbacks take their documentation from the callback.
 
-  All state transitions use Mnesia transactions.
+  ## Configuration
+
+      config :kathikon, mnesia_copies: :auto
+
+    * `:mnesia_copies` - where the tables are stored. `:ram` keeps them in memory only.
+      `:disc` keeps them in memory and on disc (`disc_copies`) in the Mnesia
+      directory of the node. `:auto` (the default) picks `:ram` on `nonode@nohost` and
+      on a node whose name contains `livebook`, and `:disc` on any other node. Any
+      other value raises `ArgumentError`. See `Kathikon.Config.mnesia_copies/0`.
+    * `:storage_backend` - not needed. `Kathikon.Storage.Mnesia` is the default.
+    * `:mnesia_context` - a module that implements `Kathikon.Storage.Mnesia.Context`,
+      used by tests to replace the transaction boundary.
+
+  `setup/0` creates the schema (for `:disc`) and the tables, and waits up to five
+  seconds for them to load. With `:disc` it stops Mnesia when it is running, creates
+  the schema if needed, and starts Mnesia again, so call it before other code uses
+  Mnesia. The application calls it at start.
+
+  Changing `:mnesia_copies` between runs is destructive: `setup/0` deletes and
+  recreates every table whose copy type on this node does not match the setting, and
+  the stored jobs are lost. `reset!/0` deletes and recreates all tables, and with
+  `:disc` it also deletes the schema.
+
+  ## Tables and record layout
+
+  Every table holds an opaque payload next to its key. The payload is the term
+  serialized with `:erlang.term_to_binary/1` and read back with
+  `:erlang.binary_to_term/2` and the `:safe` option, so atoms, tuples and structs
+  survive.
+
+  | Table | Type | Record |
+  |-------|------|--------|
+  | `:kathikon_jobs` | `:ordered_set` | `{:kathikon_jobs, id, payload}`, the payload is the `%Kathikon.Job{}` |
+  | `:kathikon_history` | `:ordered_set` | `{:kathikon_history, event_id, job_id, payload}`, the payload is the history event map |
+  | `:kathikon_batches` | `:ordered_set` | `{:kathikon_batches, batch_id, payload}`, the payload is the batch map |
+  | `:kathikon_schedules` | `:ordered_set` | `{:kathikon_schedules, id, payload}`, the payload is the schedule map |
+  | `:kathikon_unique` | `:bag`, index on `:job_id` | `{:kathikon_unique, fingerprint, job_id}` |
+
+  Only the key is queryable. Selecting jobs by queue or state, and reading the history
+  of one job, scan the whole table.
+
+  ## Transactions
+
+  Every callback that reads or writes runs in one Mnesia transaction, through
+  `Kathikon.Storage.Mnesia.Context.transaction/1` (`:mnesia.transaction/1` by default).
+  A job write and its history event commit together. A claim selects the due jobs and
+  marks them claimed in one transaction, so two concurrent claimers on the node never
+  receive the same job. Mnesia restarts a transaction when it conflicts with another,
+  so the code inside a transaction has no side effects.
+
+  A transaction is aborted with `Kathikon.Storage.Mnesia.Context.abort/1`. The backend
+  maps the outcome to the callback result: `{:atomic, value}` becomes `{:ok, value}`,
+  `{:aborted, :not_found}` becomes `{:error, :not_found}`, and any other
+  `{:aborted, reason}` becomes `{:error, reason}`. An exception raised inside a
+  transaction aborts it and returns `{:error, {reason, stacktrace}}`.
+
+  ## Optional callbacks
+
+  All optional callbacks are implemented. Notes on how:
+
+    * `insert_unique/2` and the `:unique_opts` option of `insert_jobs/2` use the
+      `:kathikon_unique` table. An insert writes the job and a
+      `{fingerprint, job_id}` row. A conflict check reads the rows for the fingerprint,
+      skips (and removes) rows whose job no longer exists, and applies the window and
+      state rules. Rows stay after a job finishes, so a completed job keeps blocking
+      duplicates. `delete/1` removes the rows of the job.
+    * `insert_jobs/2` writes one transaction per chunk of `:chunk_size` jobs.
+    * `list_jobs_page/1` filters and sorts in memory inside one transaction. It sorts
+      by `inserted_at` (falling back to `available_at`).
+    * `claim_available_jobs/3`, `claim_and_start_available_jobs/3` and `promote_scheduled/1`
+      scan the jobs table. Claims order by priority, then `available_at`.
+    * `promote_scheduled/1` has no per-call limit.
+    * Batches and schedules are stored as one payload each, keyed by id.
+
+  ## Examples
+
+  The tables and their record layout:
+
+      iex> :mnesia.table_info(:kathikon_jobs, :attributes)
+      [:id, :payload]
+      iex> :mnesia.table_info(:kathikon_unique, :type)
+      :bag
+
+  A job is one row. The payload decodes to the job struct:
+
+      iex> job = Kathikon.Job.build(MyApp.EmailWorker, %{"to" => "a@b.com"}, [])
+      iex> {:ok, stored} = Kathikon.Storage.Mnesia.insert(job)
+      iex> stored.state
+      :available
+      iex> {:atomic, [{:kathikon_jobs, id, payload}]} =
+      ...>   :mnesia.transaction(fn -> :mnesia.read(:kathikon_jobs, job.id) end)
+      iex> {id == job.id, :erlang.binary_to_term(payload).worker}
+      {true, MyApp.EmailWorker}
   """
 
   @behaviour Kathikon.Storage
@@ -203,13 +295,6 @@ defmodule Kathikon.Storage.Mnesia do
     |> normalize_transaction()
   end
 
-  @doc """
-  Atomically claims and starts up to `limit` jobs from `queue`.
-
-  Returns running jobs so callers never observe a stranded `:claimed` state.
-  """
-  @spec claim_and_start_available_jobs(atom(), pos_integer(), map()) ::
-          {:ok, [Job.t()]} | {:error, term()}
   @impl true
   def claim_and_start_available_jobs(queue, limit, claimant) when limit > 0 do
     now = DateTime.utc_now()
@@ -227,10 +312,6 @@ defmodule Kathikon.Storage.Mnesia do
     |> normalize_transaction()
   end
 
-  @doc """
-  Defers a running job to `:scheduled` with a durable history event.
-  """
-  @spec defer_job(String.t(), DateTime.t(), map()) :: {:ok, Job.t()} | {:error, term()}
   @impl true
   def defer_job(job_id, scheduled_at, metadata) do
     transaction(fn ->
@@ -612,6 +693,21 @@ defmodule Kathikon.Storage.Mnesia do
   end
 
   @impl true
+  def clear_unique_index(cutoff) do
+    transaction(fn ->
+      # Collect first, then delete, so the fold never sees its own deletes.
+      stale = :mnesia.foldl(&collect_stale_row(&1, &2, cutoff), [], @unique)
+      Enum.each(stale, &:mnesia.delete_object/1)
+      length(stale)
+    end)
+    |> elem(1)
+  end
+
+  defp collect_stale_row({@unique, _fp, job_id} = row, acc, cutoff) do
+    if stale_unique_row?(read_job(job_id), cutoff), do: [row | acc], else: acc
+  end
+
+  @impl true
   def prunable_jobs(cutoff) do
     transaction(fn ->
       all_jobs()
@@ -668,7 +764,7 @@ defmodule Kathikon.Storage.Mnesia do
     commit_job_with_history!(running, current.id, :started, :claimed, :running, claimant)
   end
 
-  @doc false
+  @impl true
   def write_batch(batch) do
     transaction(fn ->
       :mnesia.write({@batches, batch.batch_id, :erlang.term_to_binary(batch)})
@@ -677,7 +773,7 @@ defmodule Kathikon.Storage.Mnesia do
     |> normalize_transaction()
   end
 
-  @doc false
+  @impl true
   def fetch_batch(batch_id) do
     transaction(fn ->
       case :mnesia.read(@batches, batch_id) do
@@ -688,16 +784,6 @@ defmodule Kathikon.Storage.Mnesia do
     |> normalize_transaction()
   end
 
-  @doc """
-  Inserts many jobs, one transaction per chunk.
-
-  Pass `batch_id:` to attach successful ids to a `:loading` batch in the same
-  transaction as the writes. History is skipped unless `history: true`.
-  `on_error: :abort` rolls back the current chunk and returns `{:error, reason}`.
-  """
-  @spec insert_jobs([Job.t()], keyword()) ::
-          {:ok, %{ids: [String.t()], errors: [{non_neg_integer(), term()}]}}
-          | {:error, term()}
   @impl true
   def insert_jobs(jobs, opts \\ []) when is_list(jobs) and is_list(opts) do
     with {:ok, chunk_size} <- fetch_chunk_size(opts) do
@@ -710,6 +796,7 @@ defmodule Kathikon.Storage.Mnesia do
     on_error = Keyword.get(opts, :on_error, :continue)
 
     jobs
+    |> pair_unique_opts(Keyword.get(opts, :unique_opts))
     |> Enum.chunk_every(chunk_size)
     |> Enum.reduce_while({0, [], []}, fn chunk, acc ->
       reduce_job_chunk(chunk, acc, history, on_error, opts)
@@ -717,10 +804,24 @@ defmodule Kathikon.Storage.Mnesia do
     |> summarize_job_chunks()
   end
 
+  # The callback contract keeps `jobs` and `:unique_opts` as two lists. They
+  # are paired once here so chunk writes never index into a list.
+  defp pair_unique_opts(jobs, uniques) when is_list(uniques) do
+    padded = Stream.concat(uniques, Stream.repeatedly(fn -> false end))
+
+    Enum.zip_with(jobs, padded, fn
+      job, %{fingerprint: _} = unique -> {job, unique}
+      job, _other -> {job, false}
+    end)
+  end
+
+  defp pair_unique_opts(jobs, _uniques), do: Enum.map(jobs, &{&1, false})
+
+  # Per-chunk ids and errors are kept newest first and flattened once.
   defp reduce_job_chunk(chunk, {offset, ids, errors}, history, on_error, opts) do
     case insert_jobs_chunk(chunk, offset, history, on_error, opts) do
       {:ok, %{ids: chunk_ids, errors: chunk_errors}} ->
-        {:cont, {offset + length(chunk), ids ++ chunk_ids, errors ++ chunk_errors}}
+        {:cont, {offset + length(chunk), [chunk_ids | ids], [chunk_errors | errors]}}
 
       {:error, reason} ->
         {:halt, {:error, reason}}
@@ -730,13 +831,14 @@ defmodule Kathikon.Storage.Mnesia do
   defp summarize_job_chunks({:error, reason}), do: {:error, reason}
 
   defp summarize_job_chunks({_offset, ids, errors}) do
-    {:ok, %{ids: ids, errors: errors}}
+    {:ok,
+     %{
+       ids: ids |> Enum.reverse() |> Enum.concat(),
+       errors: errors |> Enum.reverse() |> Enum.concat()
+     }}
   end
 
-  @doc """
-  Writes a `:loading` batch and leaves the parent job `:running`.
-  """
-  @spec open_batch(String.t(), map()) :: {:ok, map()} | {:error, term()}
+  @impl true
   def open_batch(parent_job_id, batch_attrs) when is_map(batch_attrs) do
     transaction(fn ->
       parent = fetch_job!(parent_job_id)
@@ -765,16 +867,7 @@ defmodule Kathikon.Storage.Mnesia do
     |> normalize_transaction()
   end
 
-  @doc """
-  Seals a `:loading` batch. The parent moves to `:waiting_for_children`.
-
-  Returns a completion intent when `pending_count` is already zero.
-  """
-  @spec close_batch(String.t()) ::
-          {:ok, :pending, map()}
-          | {:ok, :complete, map(), Job.t()}
-          | {:ok, :fail, map(), Job.t()}
-          | {:error, term()}
+  @impl true
   def close_batch(batch_id) do
     transaction(fn ->
       batch = fetch_batch!(batch_id)
@@ -825,8 +918,7 @@ defmodule Kathikon.Storage.Mnesia do
     |> normalize_batch_child_transaction()
   end
 
-  @doc false
-  @spec record_batch_appended(String.t(), [String.t()]) :: {:ok, map()} | {:error, term()}
+  @impl true
   def record_batch_appended(batch_id, ids) when is_list(ids) do
     transaction(fn ->
       append_ids_to_batch!(batch_id, ids)
@@ -834,11 +926,7 @@ defmodule Kathikon.Storage.Mnesia do
     |> normalize_transaction()
   end
 
-  @doc """
-  Atomically transitions a parent to `:waiting_for_children`, inserts child jobs,
-  and writes the batch record.
-  """
-  @spec start_batch(String.t(), [Job.t()], map()) :: {:ok, map()} | {:error, term()}
+  @impl true
   def start_batch(parent_job_id, child_jobs, batch_attrs) when is_list(child_jobs) do
     transaction(fn ->
       parent = fetch_job!(parent_job_id)
@@ -896,14 +984,7 @@ defmodule Kathikon.Storage.Mnesia do
     |> normalize_transaction()
   end
 
-  @doc """
-  Atomically updates batch counters for a finished child and returns completion intent.
-  """
-  @spec record_batch_child_finished(Job.t()) ::
-          {:ok, :pending, map()}
-          | {:ok, :complete, map(), Job.t()}
-          | {:ok, :fail, map(), Job.t()}
-          | {:error, term()}
+  @impl true
   def record_batch_child_finished(%Job{batch_id: batch_id} = child) when not is_nil(batch_id) do
     transaction(fn ->
       batch = fetch_batch!(batch_id)
@@ -933,7 +1014,7 @@ defmodule Kathikon.Storage.Mnesia do
 
   def record_batch_child_finished(_), do: {:ok, :ignored}
 
-  @doc false
+  @impl true
   def list_batches do
     transaction(fn ->
       :mnesia.select(@batches, [{{:"$1", :_, :"$2"}, [], [:"$2"]}])
@@ -942,7 +1023,7 @@ defmodule Kathikon.Storage.Mnesia do
     |> elem(1)
   end
 
-  @doc false
+  @impl true
   def write_schedule(schedule) do
     transaction(fn ->
       :mnesia.write({@schedules, schedule.id, :erlang.term_to_binary(schedule)})
@@ -951,7 +1032,7 @@ defmodule Kathikon.Storage.Mnesia do
     |> normalize_transaction()
   end
 
-  @doc false
+  @impl true
   def fetch_schedule(id) do
     transaction(fn ->
       case :mnesia.read(@schedules, id) do
@@ -962,13 +1043,13 @@ defmodule Kathikon.Storage.Mnesia do
     |> normalize_transaction()
   end
 
-  @doc false
+  @impl true
   def delete_schedule(id) do
     _ = transaction(fn -> _ = :mnesia.delete({@schedules, id}) end)
     :ok
   end
 
-  @doc false
+  @impl true
   def list_schedules do
     transaction(fn ->
       :mnesia.select(@schedules, [{{:"$1", :_, :"$2"}, [], [:"$2"]}])
@@ -979,14 +1060,12 @@ defmodule Kathikon.Storage.Mnesia do
 
   defp insert_jobs_chunk(chunk, offset, history, on_error, opts) do
     batch_id = Keyword.get(opts, :batch_id)
-    unique_opts = Keyword.get(opts, :unique_opts)
 
     transaction(fn ->
       {ids, errors} =
         chunk
         |> Enum.with_index()
-        |> Enum.reduce({[], []}, fn {job, index}, acc ->
-          unique = chunk_unique(index, unique_opts)
+        |> Enum.reduce({[], []}, fn {{job, unique}, index}, acc ->
           place_chunk_job(job, unique, index, offset, history, on_error, acc)
         end)
 
@@ -996,15 +1075,6 @@ defmodule Kathikon.Storage.Mnesia do
     end)
     |> normalize_transaction()
   end
-
-  defp chunk_unique(index, unique_opts) when is_list(unique_opts) do
-    case Enum.at(unique_opts, index) do
-      %{fingerprint: _} = unique -> unique
-      _ -> false
-    end
-  end
-
-  defp chunk_unique(_index, _unique_opts), do: false
 
   defp place_chunk_job(job, false, index, offset, history, on_error, acc) do
     place_plain_chunk_job(job, index, offset, history, on_error, acc)
@@ -1260,21 +1330,39 @@ defmodule Kathikon.Storage.Mnesia do
 
   defp find_unique_conflict(unique) do
     now = DateTime.utc_now()
+    cutoff = DateTime.add(now, -Kathikon.Config.retention_period(), :millisecond)
 
     :mnesia.read({@unique, unique.fingerprint})
-    |> Enum.find_value(:none, &conflict_from_unique_row(&1, unique, now))
+    |> Enum.find_value(:none, &conflict_from_unique_row(&1, unique, now, cutoff))
   end
 
-  defp conflict_from_unique_row({@unique, fp, job_id}, unique, now) do
-    case read_job(job_id) do
-      nil ->
-        _ = :mnesia.delete_object({@unique, fp, job_id})
+  # Rows whose job is gone, or gave up (`:failed`/`:dead`) before the retention
+  # cutoff, are deleted as they are read, so they stop slowing down inserts.
+  defp conflict_from_unique_row({@unique, _fp, job_id} = row, unique, now, cutoff) do
+    existing = read_job(job_id)
+
+    cond do
+      stale_unique_row?(existing, cutoff) ->
+        _ = :mnesia.delete_object(row)
         false
 
-      existing ->
-        if Unique.conflict?(existing, unique, now), do: {:conflict, existing}, else: false
+      Unique.conflict?(existing, unique, now) ->
+        {:conflict, existing}
+
+      true ->
+        false
     end
   end
+
+  # Failed and dead jobs are never pruned, so their index rows are cleared
+  # once the job is older than the retention period.
+  defp stale_unique_row?(nil, _cutoff), do: true
+
+  defp stale_unique_row?(%Job{state: state} = job, cutoff) when state in [:failed, :dead] do
+    DateTime.compare(job.failed_at || job.inserted_at, cutoff) != :gt
+  end
+
+  defp stale_unique_row?(%Job{}, _cutoff), do: false
 
   defp resolve_unique_conflict(existing, %{on_conflict: :coalesce}), do: existing
   defp resolve_unique_conflict(_existing, %{on_conflict: :error}), do: abort(:unique)
@@ -1396,6 +1484,9 @@ defmodule Kathikon.Storage.Mnesia do
 
       :running ->
         :ok = transition!(:running, :discarded)
+
+      :dead ->
+        :ok = transition!(:dead, :discarded)
 
       other when other in [:retryable, :available, :scheduled, :claimed] ->
         :ok = transition!(other, :discarded)

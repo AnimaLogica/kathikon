@@ -1,52 +1,58 @@
 # Telemetry and observability
 
-Kathikon emits standard [`:telemetry`](https://hexdocs.pm/telemetry) events for every significant lifecycle transition.
-
-## Event prefix
-
-All events start with `[:kathikon, ...]`.
+Kathikon emits [`:telemetry`](https://hexdocs.pm/telemetry) events for job, batch and runtime activity. Every event name starts with `:kathikon`. `Kathikon.Telemetry` documents each event with its measurements and metadata.
 
 ## Job events
 
-| Event | When | Measurements | Metadata |
-|-------|------|--------------|----------|
-| `[:kathikon, :job, :inserted]` | Job enqueued | `%{}` | `queue`, `job_id`, `worker`, `state` |
-| `[:kathikon, :job, :inserted_many]` | One `insert_many/2` chunk committed | `%{count: n}` | `%{}` |
-| `[:kathikon, :job, :coalesced]` | An insert matched an existing unique job (no row written) | `%{count: 1}` | `job_id` (existing), `state` (existing), `worker`, `queue`, `submitted_queue` |
-| `[:kathikon, :job, :claimed]` | Job claimed | `%{}` | `queue`, `job_id`, `worker`, `attempt` |
-| `[:kathikon, :job, :started]` | `perform/1` begins | `%{}` | `queue`, `job_id`, `worker`, `attempt` |
-| `[:kathikon, :job, :completed]` | Success | `%{duration: μs}` | `queue`, `job_id`, `worker`, `attempt` |
-| `[:kathikon, :job, :stop]` | Success (legacy alias) | `%{duration: μs}` | `queue`, `job_id`, `worker`, `attempt`, `result: :ok` |
-| `[:kathikon, :job, :sleep]` | Deferred (`{:sleep, seconds}`) | `%{duration: μs}` | `queue`, `job_id`, `worker`, `attempt` |
-| `[:kathikon, :job, :retry]` | Failure, will retry | `%{duration: μs}` | `queue`, `job_id`, `reason`, `attempt` |
-| `[:kathikon, :job, :retried]` | Manual or automatic retry scheduled | `%{}` | `queue`, `job_id`, `worker` |
-| `[:kathikon, :job, :failed]` | Terminal failure | `%{duration: μs}` | `queue`, `job_id`, `attempt` |
-| `[:kathikon, :job, :dead]` | Moved to dead-letter | `%{duration: μs}` | `queue`, `job_id`, `attempt` |
-| `[:kathikon, :job, :discard]` | Worker discarded job | `%{duration: μs}` | `queue`, `job_id`, `attempt` |
-| `[:kathikon, :job, :cancel]` | User cancelled | `%{}` | `queue`, `job_id` |
-| `[:kathikon, :job, :prune]` | Terminal job deleted | `%{}` | `queue`, `job_id`, `state` |
-| `[:kathikon, :batch, :started]` | Batch started | `%{children: n}` | `batch_id`, `parent_job_id` |
-| `[:kathikon, :batch, :completed]` | Batch completed | `%{success_count: n}` | `batch_id`, `parent_job_id` |
+Most job events carry the same metadata: `:queue`, `:job_id`, `:worker`, `:state`, `:attempt` and `:node`.
 
-`duration` is native time units (microseconds on most platforms).
+| Event | Emitted when | Measurements |
+|-------|--------------|--------------|
+| `[:kathikon, :job, :inserted]` | `insert/3` wrote a job | `%{}` |
+| `[:kathikon, :job, :inserted_many]` | `insert_many/2` committed a chunk | `%{count: written, coalesced: n}` |
+| `[:kathikon, :job, :coalesced]` | A unique insert matched an existing job and wrote nothing | `%{count: 1}` |
+| `[:kathikon, :job, :claimed]` | A job was claimed | `%{}` |
+| `[:kathikon, :job, :started]` | The claimed job moved to `:running` | `%{}` |
+| `[:kathikon, :job, :completed]` | `perform/1` returned `:ok` or `{:ok, value}` | `%{duration: d}` |
+| `[:kathikon, :job, :stop]` | Right after `:completed`. Metadata adds `result: :ok` | `%{duration: d}` |
+| `[:kathikon, :job, :sleep]` | `perform/1` returned `{:sleep, seconds}` | `%{duration: d}` |
+| `[:kathikon, :job, :retry]` | An attempt failed and the job is `:retryable` | `%{duration: d}` |
+| `[:kathikon, :job, :retried]` | Same moment as `:retry`. Also emitted by `Kathikon.retry/2` | `%{duration: d}` or `%{}` |
+| `[:kathikon, :job, :dead]` | The last attempt failed and the job is `:dead` | `%{duration: d}` |
+| `[:kathikon, :job, :failed]` | Right after `:dead` | `%{duration: d}` |
+| `[:kathikon, :job, :discard]` | `perform/1` returned `{:discard, reason}` | `%{duration: d}` |
+| `[:kathikon, :job, :cancel]` | `Kathikon.cancel/2` cancelled a job | `%{}` |
+| `[:kathikon, :job, :prune]` | The pruner deleted a terminal job | `%{}` |
+
+`:duration` is in native time units. Convert it with `System.convert_time_unit(duration, :native, :millisecond)`.
+
+The `:coalesced` event adds `:submitted_queue`, the queue of the rejected insert. With `telemetry: :per_job`, `insert_many/2` emits `:inserted` for each job, with only `:job_id`, `:queue`, `:worker` and `:state`.
+
+## Batch events
+
+| Event | Emitted when | Measurements | Metadata |
+|-------|--------------|--------------|----------|
+| `[:kathikon, :batch, :started]` | A batch started | `%{children: n}` | `:batch_id`, `:parent_job_id` |
+| `[:kathikon, :batch, :completed]` | A batch finished with all children successful | `%{success_count: n}` | `:batch_id`, `:parent_job_id` |
 
 ## Runtime events
 
-| Event | When | Measurements | Metadata |
-|-------|------|--------------|----------|
-| `[:kathikon, :scheduler, :tick]` | Scheduler promoted jobs | `%{promoted: count}` | `%{}` |
-| `[:kathikon, :scheduler, :fired]` | Cron or schedule fired | `%{count: 1}` | `queue`, `job_id`, `worker` |
-| `[:kathikon, :pruner, :tick]` | Pruner deleted jobs | `%{pruned: count}` | `%{}` |
-| `[:kathikon, :dispatcher, :poll]` | Job claimed on poll | `%{count: 1}` | `queue`, `job_id` |
+| Event | Emitted when | Measurements | Metadata |
+|-------|--------------|--------------|----------|
+| `[:kathikon, :scheduler, :tick]` | The promoter made due `:scheduled` jobs `:available` | `%{promoted: n}` | `%{}` |
+| `[:kathikon, :scheduler, :cron_tick]` | The cron tick fired at least one schedule | `%{fired: n}` | `%{}` |
+| `[:kathikon, :scheduler, :fired]` | A one-time or cron schedule inserted a job | `%{count: 1}` | `:worker`, `:job_id`, and `:queue` or `:schedule_id` |
+| `[:kathikon, :pruner, :tick]` | The pruner deleted at least one job | `%{pruned: n}` | `%{}` |
+| `[:kathikon, :dispatcher, :poll]` | A dispatcher claimed a job on a poll | `%{count: 1}` | `:queue`, `:job_id` |
 
 ## Default logger
 
 ```elixir
-# config/dev.exs or IEx
+# config/dev.exs, or in IEx
 Kathikon.Telemetry.attach_default_logger()
 ```
 
-Logs lines like:
+It logs most events at the `:info` level, for development and debugging:
 
 ```
 [kathikon] kathikon.job.stop queue=default job=abc... %{duration: 45000} %{result: :ok, ...}
@@ -55,16 +61,26 @@ Logs lines like:
 ## Custom handler
 
 ```elixir
-:telemetry.attach(
+defmodule MyApp.KathikonMetrics do
+  def handle_event([:kathikon, :job, kind], measurements, metadata, _config) do
+    MyApp.Metrics.increment("kathikon.job.#{kind}", tags: [queue: metadata.queue])
+
+    if duration = measurements[:duration] do
+      ms = System.convert_time_unit(duration, :native, :millisecond)
+      MyApp.Metrics.timing("kathikon.job.duration", ms)
+    end
+  end
+end
+
+:telemetry.attach_many(
   "my-app-kathikon",
-  [[:kathikon, :job, :stop], [:kathikon, :job, :discard]],
-  fn event, measurements, metadata, _config ->
-    MyApp.Metrics.increment("kathikon.job.#{event |> List.last()}")
-    MyApp.Metrics.timing("kathikon.job.duration", measurements[:duration])
-  end,
+  [[:kathikon, :job, :completed], [:kathikon, :job, :dead], [:kathikon, :job, :discard]],
+  &MyApp.KathikonMetrics.handle_event/4,
   nil
 )
 ```
+
+A handler runs in the process that emitted the event. For job events that is the dispatcher, so keep handlers fast.
 
 ## Handler in tests
 
@@ -74,23 +90,25 @@ test "emits insert telemetry" do
 
   {:ok, _} = Kathikon.insert(MyWorker, %{})
 
-  assert_receive {:event, [:kathikon, :job, :inserted], %{}, metadata}
+  assert_receive {[:kathikon, :job, :inserted], ^ref, %{}, metadata}
   assert metadata.queue == :default
 end
 ```
 
-## Inspection API
+## Inspecting jobs
 
-For debugging and tests (not a production dashboard):
+Reading the whole table is for tests, debugging and small reports:
 
 ```elixir
-Kathikon.all()                    # all jobs in Mnesia
-Kathikon.fetch(job_id)            # single job
+Kathikon.all()           # every job in storage
+Kathikon.fetch(job_id)   # one job
+Kathikon.status(job_id)  # the job, its state and its history count
+Kathikon.history(job_id) # the history events of a job
 ```
 
-Phase 6 will add structured observability APIs.
+For operations use `Kathikon.Report` and `Kathikon.Dashboard`, or the Phoenix LiveDashboard page. See [Live dashboard](live-dashboard.md) and the [reporting](../reporting.md) notes.
 
 ## Related
 
-- `Kathikon.Telemetry` module
-- [Module reference](../reference/modules.md#kathikontelemetry)
+- `Kathikon.Telemetry`
+- [Module reference](../reference/modules.md)

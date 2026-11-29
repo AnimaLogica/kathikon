@@ -1,6 +1,6 @@
 # Scheduling
 
-Kathikon separates **when** work is triggered from **how** it runs.
+Kathikon separates when work is triggered from how it runs.
 
 ## One-time scheduling
 
@@ -30,7 +30,7 @@ Kathikon.schedule(MyWorker, args, cron: "0 * * * *")
 Default adapter: `Kathikon.Scheduler.BuiltIn`
 
 - `at` / `in` create durable `:scheduled` jobs promoted by `Kathikon.Scheduler.Promoter`
-- `cron` registers recurring specs in Mnesia, fired by `Kathikon.Scheduler.BuiltIn.Tick`
+- `cron` registers a recurring schedule in the storage backend. `Kathikon.Scheduler.BuiltIn.Tick` fires it.
 
 ## Configuration
 
@@ -39,4 +39,4 @@ config :elixir, :time_zone_database, Tzdata.TimeZoneDatabase
 config :kathikon, scheduler: Kathikon.Scheduler.BuiltIn, timezone: "Etc/UTC"
 ```
 
-Quantum integration is optional — see `docs/quantum_adapter.md`.
+Quantum integration is optional. See [Quantum adapter](quantum_adapter.md). For the full guide see [Scheduling](guides/scheduling.md).

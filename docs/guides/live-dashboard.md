@@ -1,6 +1,6 @@
 # LiveDashboard in a Phoenix app
 
-`Kathikon.LiveDashboard.Page` adds a **Kathikon** tab to [Phoenix LiveDashboard](https://hexdocs.pm/phoenix_live_dashboard). The tab is the operator panel: pause or resume queues, cancel cancellable jobs, filter the job list, and retry a job. It calls `Kathikon.Dashboard` — it does not start its own queue.
+`Kathikon.LiveDashboard.Page` adds a **Kathikon** tab to [Phoenix LiveDashboard](https://hexdocs.pm/phoenix_live_dashboard). The tab is the operator panel: pause or resume queues, cancel cancellable jobs, filter the job list, and retry a job. It calls `Kathikon.Dashboard` and does not start a queue of its own.
 
 The page module is compiled only when `phoenix_live_dashboard` is available. Without that dependency, the rest of Kathikon is unchanged.
 
@@ -13,7 +13,7 @@ In the Phoenix app:
 ```elixir
 def deps do
   [
-    {:kathikon, "~> 0.5.0"},
+    {:kathikon, "~> 0.6.0"},
     {:phoenix_live_dashboard, "~> 0.8"}
   ]
 end
@@ -57,11 +57,11 @@ Open `/dashboard/kathikon`.
 
 ## What the tab shows
 
-* **Pause all / Resume all** — every queue Kathikon knows about
-* **Kill all** — cancels jobs that are still cancellable. A job already in `:running` is left alone
-* **Job queue summary** — one row per queue, with a **Pause** / **Resume** button on that row
-* **Filters** — available, executing, retryable, completed, plus a text search
-* **Jobs** — id, state, queue, worker, attempts, timestamp, and **Retry**. Click a row to open every field. The values and the copy box can be selected and copied. The table pages after 50 rows
+* **Pause all / Resume all**: every queue Kathikon knows about.
+* **Kill all**: cancels jobs that are still cancellable. A job already in `:running` is left alone.
+* **Job queue summary**: one row per queue, with a **Pause** or **Resume** button on that row.
+* **Filters**: the tabs available, executing, retryable and completed, plus a text search.
+* **Jobs**: id, state, queue, worker, attempts, timestamp and **Retry**. Click a row to open every field. The values and the copy box can be selected and copied. The table pages after 50 rows.
 
 ## Without a Phoenix app
 

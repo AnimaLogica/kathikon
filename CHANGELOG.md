@@ -5,24 +5,87 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-11-27
+
+### Added
+
+- `Kathikon.Storage.Ecto`: a PostgreSQL storage backend that runs through your app's Ecto repo. Select it with `config :kathikon, storage_backend: Kathikon.Storage.Ecto, repo: MyApp.Repo`. Mnesia stays the default.
+- `Kathikon.Storage.Ecto.Migration.up/0` and `down/0` create and drop `kathikon_jobs`, `kathikon_history`, `kathikon_batches` and `kathikon_schedules`. Call them from a migration in your own app.
+- Queryable columns (`queue`, `state`, `priority`, `available_at`, `scheduled_at`, `inserted_at`, `finished_at`, `batch_id`, `parent_job_id`, `unique_fingerprint`) plus a `payload` column that holds the full `%Kathikon.Job{}` as an Erlang term, so atoms and tuples in args survive unchanged.
+- Dispatchers claim jobs with `FOR UPDATE SKIP LOCKED`, so several nodes can share a queue and never claim the same job.
+- Uniqueness uses the `unique_fingerprint` column and a transaction-scoped advisory lock per fingerprint. Deleting a job frees its fingerprint. `clear_unique_index/1` sets the fingerprint to `NULL` on `:failed` and `:dead` jobs that gave up before `now - retention_period`, and a unique insert does the same for its own key, so an old failure stops blocking a matching insert as on Mnesia. The job row is kept. `finished_at` of a failed or dead job is its failure time.
+- `insert_jobs/2` writes each chunk with one multi-row `INSERT ... ON CONFLICT DO NOTHING`, in statements of at most 2,000 rows. Chunks with uniqueness take a per-job path, with locks taken in sorted order so overlapping chunks cannot deadlock.
+- `Kathikon.child_spec/1`, and `config :kathikon, autostart: false`. The `:kathikon` application then starts nothing, and you add `Kathikon` to your supervision tree after the repo.
+- `config :kathikon, dispatch: false` stops a node from starting dispatchers, including the one `Kathikon.insert/3` starts on demand. Use it for scripts that only enqueue.
+- Optional storage callbacks for batches (`write_batch/1`, `fetch_batch/1`, `list_batches/0`, `open_batch/2`, `close_batch/1`, `start_batch/3`, `record_batch_appended/2`, `record_batch_child_finished/1`) and schedules (`write_schedule/1`, `fetch_schedule/1`, `delete_schedule/1`, `list_schedules/0`). Mnesia implements them with the same behaviour as before.
+- The `Kathikon.Storage` facade gained matching `list_batches`, `write_schedule`, `fetch_schedule`, `delete_schedule` and `list_schedules` functions.
+- A shared storage contract suite (`Kathikon.StorageContract`) that runs the same 56 tests against Mnesia and Ecto. `KATHIKON_TEST_STORAGE=ecto mix test` runs the whole suite on Postgres.
+- CI runs Postgres 16 for the test and coverage jobs, and the whole suite on the Ecto backend against Postgres 14 and 16.
+
+### Changed
+
+- `Kathikon.Scheduler.BuiltIn` reads and writes schedules through the `Kathikon.Storage` facade instead of calling `Kathikon.Storage.Mnesia` directly.
+- `ecto_sql` and `postgrex` are optional dependencies. Your app adds them when it uses the Ecto backend. Apps on Mnesia need nothing new.
+
+### Known limitations
+
+- Jobs a node has claimed stay `running` if the node dies before it finishes them. Leases and a lifeline that recovers them are planned for v0.7.0.
+- Job args are stored as an Erlang term, so they cannot be queried in SQL or read from another language.
+- Pausing a queue applies to the node you pause it on, not the cluster.
+- Not included: Oban.Web parity, Oban's plugin ecosystem, and Oban migration tooling.
+
+### Documentation
+
+- New [Ecto backend guide](docs/guides/ecto-backend.md): install, configuration, migration, supervision order, how claims and uniqueness work, and enqueueing from `mix run` or `eval`.
+- Storage, storage and embedding, and configuration guides cover the Ecto backend and the `repo`, `autostart` and `dispatch` keys. Dependency examples and the documentation index target v0.6.0.
+- Every public module, type, function and callback has a description, its arguments and options, its return values and errors, and an example. About 310 examples run as doctests. The implementation examples in the `Kathikon.Worker`, `Kathikon.Storage`, `Kathikon.Scheduler.Behaviour` and `Kathikon.Scheduler.Quantum.Scheduler` docs are compiled and run by the test suite.
+- The guides, the README, the module reference, the examples and both livebooks were checked against the code. They no longer claim that cron accepts ranges, that `:retryable` jobs can be cancelled, that the `:result` config key has an effect, or that the pruner clears dead jobs.
+- `docs/reference/modules.md` is now a map of the modules and no longer repeats the API documentation.
+- The examples wait for their jobs to run before they exit. The livebooks were run cell by cell against this version.
+
+### Fixed
+
+- `Kathikon.Storage.delete/1` and the `c:Kathikon.Storage.delete/1` callback are specified as `:ok | {:error, term()}`. `Kathikon.Dashboard.purge_jobs/1` already handled an error result, and the old spec said it could not happen.
+- `Kathikon.Batch.on_complete` is typed `{module(), map()}` and `Kathikon.Batch.close/1` no longer leaves a return value unmatched.
+- `Kathikon.Storage` doctests are skipped when the suite runs on the Ecto backend, because they assume the default backend.
+- `Kathikon.discard_dead/2` discards `:dead` jobs. It used to return `{:error, {:invalid_state, :dead}}` because the state machine had no transition out of `:dead`. `:dead -> :discarded` is now allowed in `Kathikon.Job.StateMachine` and both storage backends, so `Kathikon.Dashboard.discard_job/2` and `discard_jobs/1` handle dead jobs too, and the pruner deletes them after `retention_period`.
+- `clear_jobs!/0` in `Kathikon.Storage.Ecto` runs in one transaction and retries when PostgreSQL aborts it with a deadlock against a running dispatcher or pruner.
+- Tests that raced the running promoter or dispatchers now pause them or store jobs directly in the state they test. This removes the occasional failures on both backends.
+
 ## [0.5.0] - 2026-11-25
 
 ### Added
 
-- Job uniqueness: `use Kathikon.Worker, unique: [period:, criteria: fun]` and `Kathikon.insert/3` / `insert_many/2` `:unique` opts.
+- Job uniqueness: `use Kathikon.Worker, unique: [period:, criteria: fun]` and the `:unique` option of `Kathikon.insert/3`, `insert_many/2` and `schedule/3`.
 - `criteria:` is a function of the built `%Kathikon.Job{}` (or a `{module, function}` pair) whose return value is hashed with the worker module. It defaults to `{queue, args}`. The function runs once before storage; a failure returns `{:error, {:unique_key_failed, reason}}`.
 - `:states` defaults to `:successful`: in-flight and completed jobs block a duplicate, while failed, dead, cancelled and discarded jobs do not. `:timestamp` (`:inserted_at` or `:scheduled_at`) anchors the period, and `period: :infinity` never expires.
-- A coalesced insert emits `[:kathikon, :job, :coalesced]`, and logs a warning when the existing job is already `:completed`. `insert_many/2` returns a `coalesced:` count.
 - On conflict, returns `{:ok, existing_job}` by default (`on_conflict: :coalesce`); `on_conflict: :error` returns `{:error, :unique}`.
-- Optional storage callback `Kathikon.Storage.insert_unique/2`. Mnesia keeps a `:kathikon_unique` fingerprint bag and clears entries when jobs reach a terminal state.
+- An insert-level `unique:` list is merged over the worker's options. `unique: [period: 5]` keeps the worker's criteria; to go back to the default `{queue, args}`, pass `criteria:` explicitly. `unique: nil` uses the worker default and `unique: false` turns uniqueness off.
+- A coalesced insert emits `[:kathikon, :job, :coalesced]`, and logs a warning when the existing job is already `:completed`. `insert_many/2` returns a `coalesced:` count.
+- Optional storage callbacks `Kathikon.Storage.insert_unique/2` and `clear_unique_index/1`. Mnesia keeps a `:kathikon_unique` fingerprint bag indexed by job id. Rows live until the job is deleted (by `delete/1` or the pruner). Rows of `:failed` and `:dead` jobs, which are never pruned, are cleared once the job is older than `retention_period`: by the pruner on each tick, and by any insert that reads them.
+- `Kathikon.Telemetry.events/0` lists every event Kathikon emits.
 
 ### Changed
 
+- Invalid `unique:` options raise `ArgumentError`: `unique: true`, unknown keys, unknown states in `states:`, and a missing `:period`.
+- `insert_many/2` returns per-index errors instead of raising: `{:invalid_spec, spec}` for a spec that is not `{worker, args}`, `{worker, args, opts}` or a map; `{:invalid_unique, message}` for invalid `unique:` options; `{:invalid_schedule_at, reason}` for a bad `schedule_at`.
+- `[:kathikon, :job, :inserted_many]` measurements are now `%{count: written, coalesced: n}`. `count` was the number of returned ids; it is now the number of rows written. With `telemetry: :per_job`, coalesced specs emit `[:kathikon, :job, :coalesced]`.
+- `schedule/3` with `at:` or `in:` uses the same pipeline as `insert/3`. It emits `[:kathikon, :job, :inserted]` or `[:kathikon, :job, :coalesced]`, and `[:kathikon, :scheduler, :fired]` only when a new job was written.
+- A cron run that hits a unique duplicate is marked fired without a `[:kathikon, :scheduler, :fired]` event, so the next tick does not retry it.
+- A unique insert on a backend without `insert_unique/2` returns `{:error, :unique_not_supported}` instead of inserting a duplicate. The `insert_jobs/2` fallback reports it per index and still writes the other jobs.
+- A worker that returns a value outside the documented set fails the job with `{:invalid_return, value}`. The job retries as for `{:error, reason}`, and the dispatcher keeps running.
+- `rerun/2` and `retry_dead/2` ignore uniqueness by default and carry over `priority` and `max_attempts`. If an explicit `unique:` coalesces into the original job, they return `{:error, :coalesced}`.
+- `[:kathikon, :pruner, :tick]` measurements are `%{pruned: n, unique_cleared: m}`.
 - Roadmap: uniqueness is v0.5.0. Ecto remains v0.6.0. Leases and lifeline move to v0.7.0. Workflows/DAGs, MongoDB, SQS, dynamic queues, rate limits, and the stable API follow later.
+
+### Known limitations
+
+- Fingerprints use `:erlang.term_to_binary/2` with `[:deterministic]`, which is stable within one OTP release. They are identical on OTP 27, 28 and 29, but a future OTP release may change them. After such a change, jobs inserted before the upgrade do not coalesce with jobs inserted after it.
 
 ### Documentation
 
-- Workers guide covers uniqueness. Dependency examples and the documentation index target v0.5.0.
+- Workers guide covers uniqueness and every worker return value. New deploying guide. Dependency examples and the documentation index target v0.5.0.
+- `examples/unique_jobs.exs` and a unique jobs section in `livebooks/kathikon_demo.livemd`.
 
 ## [0.4.0] - 2026-10-09
 

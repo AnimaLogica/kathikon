@@ -8,12 +8,12 @@ Get a working job queue in your Elixir application in a few minutes.
 # mix.exs
 def deps do
   [
-    {:kathikon, "~> 0.5.0"}
+    {:kathikon, "~> 0.6.0"}
   ]
 end
 ```
 
-Kathikon starts automatically via `Kathikon.Application` when your app boots. It brings up Mnesia, the scheduler, pruner, and dispatchers for configured queues.
+Kathikon starts with your application. It sets up the Mnesia tables, then starts the scheduler, the pruner and a dispatcher for each configured queue. To store jobs in PostgreSQL instead, see the [Ecto backend guide](ecto-backend.md).
 
 ## 2. Configure queues
 
@@ -30,7 +30,7 @@ See [Configuration](configuration.md) for all options.
 
 ## 3. Define a worker
 
-Workers implement `perform/1` and return `:ok` on success or `{:error, reason}` to retry:
+A worker implements `perform/1`. It returns `:ok` on success or `{:error, reason}` to retry. See [Workers](workers.md) for every return value:
 
 ```elixir
 defmodule MyApp.Workers.SendEmail do
@@ -53,18 +53,18 @@ end
     "subject" => "Welcome"
   })
 
-# job.id    — unique id for tracking
-# job.state — :available (ready to run immediately)
-# job.queue — :default
+# job.id    - the id to track the job by
+# job.state - :available, ready to run at once
+# job.queue - :default
 ```
 
-The dispatcher claims the job, runs `perform/1` in a `Task`, and transitions the job to `:completed` on success.
+The queue's dispatcher claims the job and runs `perform/1` in a separate process. On success the job becomes `:completed`.
 
 ## 5. Check job status
 
 ```elixir
 {:ok, job} = Kathikon.fetch(job.id)
-job.state   # :completed | :running | :retryable | :dead | ...
+job.state   # :completed, :running, :retryable, :dead, ...
 ```
 
 ## 6. Enable logging (development)
@@ -74,14 +74,16 @@ job.state   # :completed | :running | :retryable | :dead | ...
 Kathikon.Telemetry.attach_default_logger()
 ```
 
-Or attach your own handler — see [Telemetry](telemetry-and-observability.md).
+To attach your own handler, see [Telemetry and observability](telemetry-and-observability.md).
 
 ## 7. Try the Livebook demo
 
-Open the [interactive demo](../../livebooks/kathikon_demo.livemd) for hands-on examples of scheduling, priority, retries, cancellation, and pruning.
+Open the [interactive demo](../../livebooks/kathikon_demo.livemd) for examples of scheduling, priority, retries, cancellation, bulk enqueue and pruning.
 
 ## Next steps
 
-- [Workers](workers.md) — error handling, exceptions, idempotency
-- [Queues & concurrency](queues-and-concurrency.md) — route work to dedicated queues
-- [Scheduling](scheduling.md) — delay execution with `schedule_in` / `schedule_at`
+- [Workers](workers.md): return values, exceptions and idempotency
+- [Queues and concurrency](queues-and-concurrency.md): route work to dedicated queues
+- [Scheduling](scheduling.md): delay a job with `schedule_in` or `schedule_at`
+- [Retries and errors](retries-and-errors.md)
+- [Ecto backend](ecto-backend.md): store jobs in PostgreSQL

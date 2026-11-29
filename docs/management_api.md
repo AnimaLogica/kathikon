@@ -1,6 +1,6 @@
 # Management API
 
-Operational functions return tagged tuples for dashboard use.
+The operational functions return tagged tuples, so a dashboard or a script can match on the result.
 
 ```elixir
 Kathikon.status(job_id)
@@ -21,7 +21,7 @@ Kathikon.history(job_id)
 
 ## Rerun semantics
 
-`Kathikon.rerun/2` creates a **new** linked job. The original record is unchanged. The new job sets `rerun_of` and `original_job_id` for audit trails.
+`Kathikon.rerun/2` inserts a new job. The original job is unchanged. The new job sets `rerun_of` and `original_job_id` so the two can be linked.
 
 ## Dashboard facade
 
@@ -48,18 +48,18 @@ live_dashboard "/dashboard",
   allow_destructive_actions: true
 ```
 
-`allow_destructive_actions: true` enables pause, kill, and retry. Without a Phoenix app, use `iex examples/live_dashboard_ops.exs` or [livebooks/live_dashboard.livemd](../livebooks/live_dashboard.livemd).
+`allow_destructive_actions: true` enables pause, kill and retry. Without a Phoenix app, use `iex examples/live_dashboard_ops.exs` or [livebooks/live_dashboard.livemd](../livebooks/live_dashboard.livemd).
 
 ## Remote ops
 
 `mix kathikon.ops --node kathikon@host summary` calls the node through `Kathikon.Dashboard.RPC`.
 
-Both nodes must share the same Erlang cookie. The machine running `mix kathikon.ops` must be a **named node**, for example:
+Both nodes must share the same Erlang cookie. The node that runs `mix kathikon.ops` must be named, for example:
 
 ```bash
-# Terminal 1 — remote Kathikon node
+# Terminal 1: the Kathikon node
 elixir --name kathikon@127.0.0.1 --cookie SECRET -S mix run --no-halt
 
-# Terminal 2 — ops CLI
+# Terminal 2: the ops CLI
 elixir --name ops@127.0.0.1 --cookie SECRET -S mix kathikon.ops --node kathikon@127.0.0.1 summary
 ```

@@ -1,7 +1,7 @@
 defmodule Kathikon.MixProject do
   use Mix.Project
 
-  @version "0.5.0"
+  @version "0.6.0"
 
   def project do
     [
@@ -16,16 +16,21 @@ defmodule Kathikon.MixProject do
       start_permanent: Mix.env() == :prod,
       elixirc_paths: elixirc_paths(Mix.env()),
       test_coverage: [tool: ExCoveralls],
-      preferred_cli_env: [
+      aliases: [verify: &verify/1],
+      deps: deps()
+    ]
+  end
+
+  def cli do
+    [
+      preferred_envs: [
         coveralls: :test,
         "coveralls.detail": :test,
         "coveralls.post": :test,
         "coveralls.html": :test,
         "coveralls.json": :test,
         sobelow: :dev
-      ],
-      aliases: [verify: &verify/1],
-      deps: deps()
+      ]
     ]
   end
 
@@ -45,6 +50,8 @@ defmodule Kathikon.MixProject do
       {:tzdata, "~> 1.1"},
       {:quantum, "~> 3.5", optional: true},
       {:phoenix_live_dashboard, "~> 0.8", optional: true},
+      {:ecto_sql, "~> 3.12", optional: true},
+      {:postgrex, "~> 0.19", optional: true},
       {:jason, "~> 1.4", only: [:dev, :test]},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:ex_slop, "~> 0.4", only: [:dev, :test], runtime: false},
@@ -58,7 +65,7 @@ defmodule Kathikon.MixProject do
 
   defp dialyzer do
     [
-      plt_add_apps: [:mnesia, :mix],
+      plt_add_apps: [:mnesia, :mix, :ecto, :ecto_sql, :postgrex],
       flags: [:unmatched_returns, :error_handling, :underspecs]
     ]
   end
@@ -66,11 +73,22 @@ defmodule Kathikon.MixProject do
   defp package do
     [
       name: "kathikon",
-      files: ~w(lib docs livebooks .formatter.exs mix.exs README.md LICENSE CHANGELOG.md),
+      files:
+        ~w(lib livebooks .formatter.exs mix.exs README.md LICENSE CHANGELOG.md) ++ doc_files(),
       licenses: ["MIT"],
       maintainers: ["Thanos Vassilakis"],
       links: %{"GitHub" => "https://github.com/AnimaLogica/kathikon"}
     ]
+  end
+
+  # Ship only the docs listed as ExDoc extras, not drafts, reviews or articles.
+  defp doc_files do
+    extras()
+    |> Enum.map(fn
+      {path, _opts} -> path
+      path -> path
+    end)
+    |> Enum.filter(&String.starts_with?(&1, "docs/"))
   end
 
   defp docs do
@@ -82,10 +100,32 @@ defmodule Kathikon.MixProject do
       assets: %{"docs/screenshots" => "screenshots"},
       groups_for_modules: [
         API: ~r/^Kathikon$/,
-        Core: ~r/^Kathikon\.(Job|Worker|Config|Storage|Telemetry|Report|Batch|Dashboard)$/,
-        Ops: [Kathikon.LiveDashboard.Page],
-        Runtime: ~r/^Kathikon\.(Application|Queue|Dispatcher|Scheduler|Pruner)/,
-        Storage: ~r/^Kathikon\.Storage/
+        Core: ~r/^Kathikon\.(Job|Worker|Config|Telemetry|Timezone|Batch|Cron)(\.|$)/,
+        Scheduling: [
+          Kathikon.Scheduler,
+          Kathikon.Scheduler.Behaviour,
+          Kathikon.Scheduler.BuiltIn,
+          Kathikon.Scheduler.Quantum,
+          Kathikon.Scheduler.Quantum.Scheduler
+        ],
+        Storage: ~r/^Kathikon\.Storage/,
+        Ops: [
+          Kathikon.Report,
+          Kathikon.Dashboard,
+          Kathikon.Dashboard.RPC,
+          Kathikon.LiveDashboard.Page,
+          Mix.Tasks.Kathikon.Ops
+        ],
+        Runtime: [
+          Kathikon.Application,
+          Kathikon.Queue,
+          Kathikon.QueueControl,
+          Kathikon.Dispatcher,
+          Kathikon.Scheduler.BuiltIn.Tick,
+          Kathikon.Scheduler.Promoter,
+          Kathikon.Pruner,
+          Kathikon.Lifeline
+        ]
       ],
       groups_for_extras: [
         Introduction: ~r/(^README|CHANGELOG|docs\/documentation)/i,
@@ -113,6 +153,7 @@ defmodule Kathikon.MixProject do
       "docs/guides/cancellation.md",
       "docs/storage.md",
       "docs/guides/storage-and-embedding.md",
+      "docs/guides/ecto-backend.md",
       "docs/job_lifecycle.md",
       "docs/batches.md",
       "docs/guides/bulk-enqueue.md",
@@ -122,6 +163,7 @@ defmodule Kathikon.MixProject do
       "docs/reporting.md",
       "docs/guides/telemetry-and-observability.md",
       "docs/guides/configuration.md",
+      "docs/guides/deploying.md",
       "docs/quantum_adapter.md",
       "docs/architecture.md",
       # "docs/articles/kathikon_v0_2_0_control_scheduling_batches.md",
