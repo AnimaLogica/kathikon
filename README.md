@@ -5,6 +5,10 @@
 [![Hex version](https://img.shields.io/hexpm/v/kathikon.svg)](https://hex.pm/packages/kathikon)
 [![Hex Docs](https://img.shields.io/badge/hex-docs-8A33A3.svg)](https://hexdocs.pm/kathikon)
 
+
+<img width="700" height="391" alt="kathikon" src="https://github.com/user-attachments/assets/9e1d7f1c-8f98-4e00-8dac-9451655eb806" />
+
+
 **Kathikon** (Greek: καθήκον, "duty" or "obligation") is a BEAM-native durable job queue for Elixir.
 
 A job is a durable obligation. It ends completed, retried, cancelled or discarded, and is not silently lost.
