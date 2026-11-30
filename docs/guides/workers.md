@@ -94,6 +94,8 @@ Mnesia stores one `:kathikon_unique` row per unique job. The row stays until the
 
 The Ecto backend has no index table. The fingerprint is a column of the job row, so deleting a job frees it. For failed and dead jobs the pruner and any matching insert set the column to `NULL` after `retention_period`, and the job stays. The effect on `states:` and `period` is the same.
 
+A cleared fingerprint is not restored. That matters only if the job could run again, and a failed or dead job cannot: `retry/2` refuses it with `{:error, {:invalid_transition, state, target}}`. To run it again, use `retry_dead/2` or `rerun/2`, which insert a new job. That job is unique only if you pass `unique:`, so a later matching insert creates a second job unless you do.
+
 ### Choosing the criteria
 
 `criteria:` decides what counts as "the same job". Return only the part you care about:

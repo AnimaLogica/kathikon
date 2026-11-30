@@ -47,7 +47,9 @@ if Code.ensure_loaded?(Ecto.Repo) do
     # With `state IN ('available', 'retryable')` the claim index cannot return rows in
     # priority order, so MySQL sorts, and `SKIP LOCKED` then locks every claimable row of
     # the queue before the `LIMIT` applies. One query per state reads the index in order
-    # and locks only the rows it returns.
+    # and locks only the rows it returns. Each query may return `limit` rows, so a claim
+    # can lock twice as many rows as it keeps; the surplus stays locked until the claim
+    # commits (see `claimable_jobs/3` in `Kathikon.Storage.Ecto`).
     @impl true
     def claim_state_groups(states), do: Enum.map(states, &[&1])
 

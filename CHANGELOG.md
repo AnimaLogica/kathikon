@@ -52,6 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- The workers guide says that a cleared fingerprint is never restored: `retry/2` refuses failed and dead jobs, and `retry_dead/2` and `rerun/2` insert a new job that is unique only with `unique:`.
 - The deploying guide shows how many transactions Kathikon sends to the database when idle (`nodes × (queues × 1000 / poll_interval + 2 × 1000 / scheduler_interval)`), recommends `poll_interval: 1_000` or more on the Ecto backend, and says how to size `pool_size` (the app's need plus `queues + 2` per node, within the database's connection limit). The default `poll_interval` stays 200 ms for Mnesia.
 - The Ecto backend guide has a section on enqueueing in your own transaction (`Repo.transaction/1` and `Ecto.Multi`), with what happens to events, locks and errors before the commit.
 - New [Ecto backend guide](docs/guides/ecto-backend.md): install, configuration, migration, supervision order, how claims and uniqueness work, and enqueueing from `mix run` or `eval`.
@@ -72,6 +73,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Kathikon.discard_dead/2` discards `:dead` jobs. It used to return `{:error, {:invalid_state, :dead}}` because the state machine had no transition out of `:dead`. `:dead -> :discarded` is now allowed in `Kathikon.Job.StateMachine` and both storage backends, so `Kathikon.Dashboard.discard_job/2` and `discard_jobs/1` handle dead jobs too, and the pruner deletes them after `retention_period`.
 - `clear_jobs!/0` in `Kathikon.Storage.Ecto` runs in one transaction and retries when PostgreSQL aborts it with a deadlock against a running dispatcher or pruner.
 - Tests that raced the running promoter or dispatchers now pause them or store jobs directly in the state they test. This removes the occasional failures on both backends.
+- `insert_jobs/2` on the Ecto backend joins its per-chunk ids and errors once at the end. It used to append them on every chunk, which copied the ids gathered so far each time (about 40 million list cells for 200,000 jobs in chunks of 500).
+- The `clear_unique_index/1` docs say a failed or dead job is cleared when it failed at or before the cutoff, which is what both backends do, and no longer say every backend removes entries whose job is gone (only Mnesia keeps such entries).
+- A test guards SQLite's timestamp ordering: a claim orders two jobs whose `available_at` differs only in microseconds, one of them on a whole second.
 
 ## [0.5.0] - 2026-11-25
 

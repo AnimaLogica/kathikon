@@ -333,6 +333,33 @@ defmodule Kathikon.Storage.EctoTest do
     end
   end
 
+  describe "timestamps" do
+    # SQLite stores timestamps as ISO 8601 text and compares them as text, which is
+    # only correct while every value has six fractional digits. A whole second
+    # written as `...:00Z` would sort after `...:00.000005Z`.
+    test "a claim orders jobs whose times differ only in microseconds" do
+      on_second = ~U[2026-01-01 00:00:00Z]
+      later = DateTime.add(on_second, 5, :microsecond)
+      build = fn at -> %{Job.build(SuccessWorker, %{}, queue: :usec) | available_at: at} end
+
+      # Inserted first, so insertion order alone would claim it first.
+      second = build.(later)
+      first = build.(on_second)
+      assert {:ok, %{errors: []}} = Storage.insert_jobs([second, first])
+
+      claimant = %{node: node(), pid: "t", claimed_at: DateTime.utc_now(), dispatcher_id: self()}
+      assert {:ok, [claimed]} = EctoStorage.claim_available_jobs(:usec, 1, claimant)
+      assert claimed.id == first.id
+
+      if EctoSupport.adapter() == :sqlite do
+        %{rows: rows} =
+          EctoSupport.repo().query!("SELECT available_at FROM kathikon_jobs WHERE queue = 'usec'")
+
+        assert rows |> Enum.map(fn [text] -> byte_size(text) end) |> Enum.uniq() |> length() == 1
+      end
+    end
+  end
+
   describe "unique fingerprint lifetime" do
     @retention_ms :timer.hours(1)
 

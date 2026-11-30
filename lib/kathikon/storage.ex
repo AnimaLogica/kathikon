@@ -987,8 +987,9 @@ defmodule Kathikon.Storage do
 
   @doc """
   Optional. Removes uniqueness index entries that can no longer block an insert:
-  entries whose job is gone, and entries whose job is `:failed` or `:dead` and failed
-  before `cutoff`. The jobs themselves are kept. Returns the number of entries removed.
+  entries whose job is `:failed` or `:dead` and failed at or before `cutoff`, and, on a
+  backend that keeps the index apart from the jobs, entries whose job is gone. The jobs
+  themselves are kept. Returns the number of entries removed.
 
   On the Mnesia backend an entry is a row of the `:kathikon_unique` table. On the Ecto
   backend the fingerprint is a column of the job row, so the count is the number of
@@ -1000,7 +1001,7 @@ defmodule Kathikon.Storage do
   ## Arguments
 
     * `cutoff` - a `t:DateTime.t/0`. A `:failed` or `:dead` job whose failure time is
-      earlier than this stops blocking inserts.
+      at or before this stops blocking inserts.
 
   ## Returns
 
@@ -1017,7 +1018,7 @@ defmodule Kathikon.Storage do
     stale =
       for {fingerprint, %{state: state, failed_at: failed_at}} <- fingerprints(),
           state in [:failed, :dead],
-          DateTime.compare(failed_at, cutoff) == :lt,
+          DateTime.compare(failed_at, cutoff) != :gt,
           do: fingerprint
 
     Enum.each(stale, &delete_fingerprint/1)
@@ -2252,14 +2253,14 @@ defmodule Kathikon.Storage do
   Clears uniqueness index rows that no longer block anything. Calls
   `c:clear_unique_index/1`.
 
-  Removes rows whose job is gone, and rows whose job is `:failed` or `:dead` and failed
-  before `cutoff`. The jobs are kept. Returns `0` when the backend does not implement the
-  callback.
+  Clears the entries of `:failed` and `:dead` jobs that failed at or before `cutoff`, so
+  they stop blocking inserts. The jobs are kept. Returns `0` when the backend does not
+  implement the callback.
 
   ## Arguments
 
-    * `cutoff` - a `t:DateTime.t/0`. Failed and dead jobs that failed before it no longer
-      block inserts.
+    * `cutoff` - a `t:DateTime.t/0`. Failed and dead jobs that failed at or before it no
+      longer block inserts.
 
   ## Returns
 

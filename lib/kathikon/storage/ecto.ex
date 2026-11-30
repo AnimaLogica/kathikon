@@ -609,7 +609,12 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
           |> Enum.flat_map(&claimable_row(&1, now))
         end)
 
-      # One group is already in claim order. With several, merge them and keep the best.
+      # One group is already in claim order. With several (MySQL), merge them and
+      # keep the best. Each group's select locked up to `limit` rows, so up to
+      # `groups × limit` rows are locked and the surplus is dropped here. Those
+      # rows stay locked until this claim commits, and other claimers skip them
+      # in that window. The window is one short transaction, so this is accepted
+      # rather than re-selecting the surplus without the lock.
       case groups do
         [_single] -> jobs
         _several -> jobs |> Enum.sort_by(&claim_order/1) |> Enum.take(limit)
@@ -1203,10 +1208,12 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
       |> summarize_job_chunks()
     end
 
+    # Collects each chunk's lists newest first and joins them once at the end,
+    # so a large insert does not copy the ids gathered so far on every chunk.
     defp reduce_job_chunk(chunk, {offset, ids, errors}, history, on_error, opts) do
       case insert_jobs_chunk(chunk, offset, history, on_error, opts) do
         {:ok, %{ids: chunk_ids, errors: chunk_errors}} ->
-          {:cont, {offset + length(chunk), ids ++ chunk_ids, errors ++ chunk_errors}}
+          {:cont, {offset + length(chunk), [chunk_ids | ids], [chunk_errors | errors]}}
 
         {:error, reason} ->
           {:halt, {:error, reason}}
@@ -1214,7 +1221,12 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
     end
 
     defp summarize_job_chunks({:error, reason}), do: {:error, reason}
-    defp summarize_job_chunks({_offset, ids, errors}), do: {:ok, %{ids: ids, errors: errors}}
+
+    defp summarize_job_chunks({_offset, ids, errors}) do
+      {:ok, %{ids: join_chunks(ids), errors: join_chunks(errors)}}
+    end
+
+    defp join_chunks(chunks), do: chunks |> Enum.reverse() |> Enum.concat()
 
     defp insert_jobs_chunk(chunk, offset, history, on_error, opts) do
       batch_id = Keyword.get(opts, :batch_id)

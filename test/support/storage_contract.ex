@@ -502,6 +502,25 @@ defmodule Kathikon.StorageContract do
           assert length(Storage.all()) == 25
         end
 
+        test "keeps ids and error indexes in input order across many chunks" do
+          taken = for _ <- 1..3, do: insert!()
+          taken_at = %{6 => Enum.at(taken, 0), 32 => Enum.at(taken, 1), 57 => Enum.at(taken, 2)}
+
+          jobs =
+            for i <- 0..59 do
+              case taken_at do
+                %{^i => existing} -> build(id: existing.id)
+                _ -> build(args: %{"n" => i})
+              end
+            end
+
+          assert {:ok, %{ids: ids, errors: errors}} = Storage.insert_jobs(jobs, chunk_size: 4)
+
+          fresh = for {job, i} <- Enum.with_index(jobs), i not in [6, 32, 57], do: job.id
+          assert ids == fresh
+          assert Enum.map(errors, &elem(&1, 0)) == [6, 32, 57]
+        end
+
         test "writes no history by default and one row per job with history: true" do
           [quiet] = jobs = [build()]
           assert {:ok, %{ids: [_]}} = Storage.insert_jobs(jobs)
