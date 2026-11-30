@@ -466,7 +466,7 @@ A job that fails its last attempt becomes `:dead`. It does not become `:discarde
     schedule_in: 60
   )
 
-{:ok, cancelled} = Kathikon.cancel(job.id)
+{:ok, %{state: :cancelled}} = Kathikon.cancel(job.id)
 
 # A second cancel returns {:error, {:invalid_state, :cancelled}}.
 Kathikon.cancel(job.id)

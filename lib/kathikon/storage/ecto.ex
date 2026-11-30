@@ -127,7 +127,7 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
 
     Deleting a job frees its fingerprint. The pruner never deletes `:failed` and `:dead`
     jobs, so `clear_unique_index/1` sets `unique_fingerprint` to `NULL` on those that
-    gave up before `now - retention_period`, and keeps the job. A unique insert does the
+    gave up at or before `now - retention_period`, and keeps the job. A unique insert does the
     same for its own fingerprint, under the lock, before it looks for a conflict. So an
     old failed or dead job stops blocking a matching insert, even with
     `period: :infinity`, as on the Mnesia backend.
