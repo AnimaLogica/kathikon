@@ -4,7 +4,7 @@
 Mix.install(
   [
     # {:kathikon, path: Path.join(__DIR__, "..")},
-    {:kathikon, "~> 0.5.0"},
+    {:kathikon, "~> 0.6.0"},
     {:phoenix_playground, "~> 0.1.9"},
     {:phoenix_live_dashboard, "~> 0.8"}
   ],
@@ -20,29 +20,29 @@ Mix.install(
 
 ## Intro
 
-Boots a **single-file Phoenix app** with
-[Phoenix Playground](https://hex.pm/packages/phoenix_playground):
+This notebook starts a single-file Phoenix app with
+[Phoenix Playground](https://hex.pm/packages/phoenix_playground). The app has two pages:
 
-* Control panel — pause or resume every queue, kill cancellable jobs, filter and retry jobs
-* LiveDashboard — the same `Kathikon.LiveDashboard.Page` at `/dashboard/kathikon`
+* A control panel at `/` to pause or resume every queue, cancel cancellable jobs, and filter and retry jobs.
+* LiveDashboard at `/dashboard`, with the same `Kathikon.LiveDashboard.Page` at `/dashboard/kathikon`.
 
-The publisher succeeds about 90% of the time and fails about 10%.
+A publisher process inserts a job every 750 ms. About 9 in 10 succeed. Every 10th fails and becomes `:retryable`.
+
+Kathikon runs on its default Mnesia backend, in RAM. The same page works with the Ecto backend (PostgreSQL, MySQL or SQLite). See the [Ecto backend guide](https://hexdocs.pm/kathikon/ecto-backend.html).
 
 Sibling: `examples/live_dashboard_ops.exs`
 
 ### Before you evaluate
 
-1. Open from a **repo clone** so the path dependency resolves
-2. Free **port 4000**
-3. Evaluate **Install**, then **Start** — opens the control panel
+1. Free port 4000.
+2. Evaluate the install cell at the top, then the **Start** cell below. It opens the control panel in your browser.
+3. To run against a checkout of the repository instead of the Hex release, comment out the Hex line in the install cell and uncomment the `path:` line.
 
 ---
 
 ## Start
 
 ```elixir
-
-
 unless Code.ensure_loaded?(Kathikon.LiveDashboard.Page) do
   raise """
   Kathikon.LiveDashboard.Page did not compile.
@@ -136,7 +136,7 @@ defmodule Demo.ControlLive do
     ~H"""
     <main class="wrap">
       <p class="muted">
-        Same view as <a href="/dashboard/kathikon">LiveDashboard → Kathikon</a>
+        Same view as <a href="/dashboard/kathikon">LiveDashboard, Kathikon tab</a>
       </p>
       <Kathikon.LiveDashboard.Page.dashboard
         queues={@queues}
@@ -386,14 +386,14 @@ Demo.Seed.run()
 
 ## How to use
 
-1. **Start publisher** — about 9 in 10 jobs succeed; every 10th fails and becomes retryable
-2. **Pause all / Resume all** — toggles every queue through `Kathikon.Dashboard`
-3. **Pause / Resume** on a queue row toggles that queue only
-4. **Kill all** — cancels cancellable jobs (running jobs are left alone)
-5. Filter by **available**, **executing**, **retryable**, or **completed**, or type in the search box
-6. **Retry** on a job row calls `Kathikon.Dashboard.retry_job/1`
-7. When more than 50 jobs match, use **Previous** / **Next** under the job table
-8. Open **[LiveDashboard → Kathikon](http://localhost:4000/dashboard/kathikon)** for the same page inside LiveDashboard
+1. **Start publisher** inserts a job every 750 ms. About 9 in 10 succeed. Every 10th fails and becomes `:retryable`.
+2. **Pause all** and **Resume all** pause or resume every queue through `Kathikon.Dashboard`.
+3. **Pause** or **Resume** on a queue row affects that queue only.
+4. **Kill all** cancels the jobs that can still be cancelled. Running jobs are left alone.
+5. Filter by **available**, **executing**, **retryable** or **completed**, or type in the search box.
+6. **Retry** on a job row calls `Kathikon.Dashboard.retry_job/1`. A `:retryable` job is made available again.
+7. When more than 50 jobs match, use **Previous** and **Next** under the job table.
+8. Open [LiveDashboard, Kathikon tab](http://localhost:4000/dashboard/kathikon) for the same page inside LiveDashboard.
 
 ## CLI twin
 

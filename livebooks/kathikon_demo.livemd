@@ -3,11 +3,9 @@
 ```elixir
 Mix.install(
   [
+    {:kathikon, "~> 0.6.0"},
     # {:kathikon, path: Path.expand("..", __DIR__), env: :prod},
-    {:kathikon, "~> 0.5.0"},
-    {:kino, "~> 0.19.0"},
-    {:kino_vega_lite, "~> 0.1.11"},
-    {:tzdata, "~> 1.2"}
+    {:kino, "~> 0.19.0"}
   ],
   config: [
     kathikon: [
@@ -29,23 +27,25 @@ Mix.install(
 
 ## Intro
 
-**Kathikon** is a BEAM-native durable job queue. Jobs live in Mnesia and run through explicit states: `scheduled → available → claimed → running → completed | retryable | dead | cancelled`. This notebook uses the local repo, not a Hex pin.
+**Kathikon** is a BEAM-native durable job queue. A job moves through explicit states: `scheduled`, `available`, `claimed`, `running`, and then `completed`, `retryable` (with another attempt to come), `dead`, `discarded` or `cancelled`. A batch parent also passes through `waiting_for_children`.
 
-Run the setup cells top-to-bottom, then try each demo section.
+This notebook installs Kathikon v0.6.0 from Hex and uses the default Mnesia backend, in RAM. Kathikon can also store jobs in PostgreSQL, MySQL or SQLite through Ecto. See the [Ecto backend guide](https://hexdocs.pm/kathikon/ecto-backend.html). That backend needs a repo and a database, so this notebook does not use it.
+
+Run the setup cells from top to bottom, then try each section.
 
 ## Setup
 
 ### Install & configure
 
-Livebook runs on a named node without a Mnesia disc directory — use `mnesia_copies: :ram` (also auto-detected when the node name contains `livebook`).
+Livebook runs on a named node that has no Mnesia disc directory, so the config sets `mnesia_copies: :ram`. Kathikon also picks RAM by itself when the node name contains `livebook`.
 
-Use `env: :prod` so `Mix.install` only pulls runtime deps (`:telemetry`). `env: :dev` would require dev-only tools (`ex_doc`, `sobelow`, …) that are not fetched in Livebook.
+To run the notebook against a checkout of the repository, comment out the Hex line and uncomment the `path:` line. The `env: :prod` option on that line makes `Mix.install` fetch only runtime dependencies. With the default `:dev` it would also fetch development tools such as `ex_doc` and `sobelow`.
 
 <!-- livebook:{"break_markdown":true} -->
 
 ### Reset demo jobs
 
-`Mix.install` starts Kathikon (and Mnesia) automatically.
+`Mix.install` starts Kathikon, and Mnesia with it. This cell removes any jobs left from an earlier run.
 
 ```elixir
 :ok = Kathikon.Storage.clear_jobs!()
@@ -110,6 +110,26 @@ defmodule Demo do
   def dispatcher(queue) do
     GenServer.whereis({:via, Registry, {Kathikon.Registry, {:dispatcher, queue}}})
   end
+
+  # Waits until the activity log has `count` entries.
+  def await_log(count, timeout \\ 10_000) do
+    deadline = System.monotonic_time(:millisecond) + timeout
+    poll_log(count, deadline)
+  end
+
+  defp poll_log(count, deadline) do
+    cond do
+      length(Demo.Log.entries()) >= count ->
+        :ok
+
+      System.monotonic_time(:millisecond) > deadline ->
+        {:error, :timeout}
+
+      true ->
+        Process.sleep(100)
+        poll_log(count, deadline)
+    end
+  end
 end
 ```
 
@@ -132,7 +152,7 @@ end
 
 ### FlakyPaymentWorker
 
-Fails once, then succeeds — shows retries.
+Fails on the first attempt and succeeds on the second. It shows retries.
 
 ```elixir
 defmodule Demo.FlakyPaymentWorker do
@@ -164,7 +184,7 @@ end
 
 ### ThumbnailWorker
 
-Slow jobs — good for watching concurrency.
+Slow jobs, for watching concurrency.
 
 ```elixir
 defmodule Demo.ThumbnailWorker do
@@ -196,6 +216,24 @@ defmodule Demo.ImportRowWorker do
 end
 ```
 
+### MediaWorker
+
+Unique on `media_id` for 60 seconds. Other args do not count.
+
+```elixir
+defmodule Demo.MediaWorker do
+  use Kathikon.Worker,
+    unique: [period: 60, criteria: fn job -> job.args["media_id"] end]
+
+  @impl true
+  def perform(%{args: %{"media_id" => id}}) do
+    Process.sleep(200)
+    Demo.Log.append("Processed media #{id}")
+    :ok
+  end
+end
+```
+
 ### FlashSaleWorker
 
 ```elixir
@@ -212,7 +250,7 @@ end
 
 ### AsyncStore
 
-Simulates a 3rd-party API that returns `:pending` until the async job is ready.
+Simulates a third-party API that returns `:pending` until the work is ready.
 
 ```elixir
 defmodule Demo.AsyncStore do
@@ -246,7 +284,7 @@ end
 
 ### AsyncRequestWorker
 
-Typical `{:sleep, seconds}` use case: poll an external endpoint until the result is ready.
+A typical use of `{:sleep, seconds}`: poll an external endpoint until the result is ready.
 
 ```elixir
 defmodule Demo.AsyncRequestWorker do
@@ -258,7 +296,7 @@ defmodule Demo.AsyncRequestWorker do
   def perform(%{args: %{"request_url" => request_url}}) do
     case Demo.AsyncStore.status(request_url) do
       {:ok, data} ->
-        Demo.Log.append("Data received — processing #{inspect(data)}")
+        Demo.Log.append("Data received, processing #{inspect(data)}")
         Demo.AsyncStore.forget(request_url)
         :ok
 
@@ -286,6 +324,7 @@ end
 | Cancel newsletter | `SendEmailWorker`    | `cancel/1`          |
 | Thumbnails        | `ThumbnailWorker`    | concurrency         |
 | Bulk import       | `ImportRowWorker`    | `insert_many/2`     |
+| Unique media      | `MediaWorker`        | `unique:`           |
 
 ---
 
@@ -325,7 +364,7 @@ Demo.await(job.id, :completed)
 
 ## 3. Scheduled digest
 
-Insert, wait for the scheduler to promote, then wait for completion — all in one cell so `job` stays in scope.
+Insert the job, wait for the scheduler to promote it, then wait for completion. One cell does all three so `job` stays in scope.
 
 ```elixir
 {:ok, job} =
@@ -369,7 +408,7 @@ Demo.Log.entries()
 
 ## 5. Payment retry
 
-~5 seconds between attempts (exponential backoff).
+After the first failed attempt the job waits `5` seconds (`attempt * attempt * 5`, so `20` after the second).
 
 ```elixir
 Demo.Log.clear()
@@ -383,7 +422,7 @@ Demo.Log.clear()
 
 ## 6. Async polling
 
-Poll a 3rd-party endpoint until the async result is ready. While status is `:pending`, return `{:sleep, seconds}` — the job moves to `:scheduled` and runs again later **without** incrementing `attempts` or appending to `errors` (contrast with **Payment retry** above). Production intervals are often much longer (e.g. `{:sleep, 360}`); we use 3s here so the demo finishes quickly.
+Poll a third-party endpoint until the async result is ready. While the status is `:pending`, the worker returns `{:sleep, seconds}`. The job goes back to `:scheduled` and runs again later. It does not count as a failure: `attempts` does not change and `errors` stays empty, unlike the payment retry above. A real interval is often much longer, for example `{:sleep, 360}`. This demo uses 3 seconds so it finishes quickly.
 
 ```elixir
 Demo.Log.clear()
@@ -407,7 +446,7 @@ Process.sleep(400)
 
 ## 7. Dead letter
 
-Exhausted retries move the job to `:dead` (not `:discarded` — that state is for explicit `{:discard, reason}` returns).
+A job that fails its last attempt becomes `:dead`. It does not become `:discarded`: that state is for a worker that returns `{:discard, reason}`.
 
 ```elixir
 {:ok, job} =
@@ -427,7 +466,9 @@ Exhausted retries move the job to `:dead` (not `:discarded` — that state is fo
     schedule_in: 60
   )
 
-{:ok, cancelled} = Kathikon.cancel(job.id)
+{:ok, %{state: :cancelled}} = Kathikon.cancel(job.id)
+
+# A second cancel returns {:error, {:invalid_state, :cancelled}}.
 Kathikon.cancel(job.id)
 ```
 
@@ -446,9 +487,9 @@ Demo.Log.entries()
 
 ## 10. Bulk enqueue
 
-`insert_many/2` writes many independent jobs in chunks of 500 by default. This cell uses `chunk_size: 10` so the chunking is visible on a small list. The queue is paused during the write, then resumed.
+`insert_many/2` writes many independent jobs in chunks of 500 by default. This cell uses `chunk_size: 10` so the chunking shows on a small list. The queue is paused during the write and resumed afterwards, so no job runs while the write is timed.
 
-No `:inserted` history row is written unless you pass `history: true`. The job record still has `inserted_at`. Claim and completion still append history when those transitions happen.
+No `:inserted` history event is written unless you pass `history: true`. The job still has `inserted_at`, and later transitions such as claim and completion still write history.
 
 ```elixir
 :ok = Kathikon.pause_queue(:default)
@@ -470,14 +511,16 @@ specs = Enum.map(1..40, &{Demo.ImportRowWorker, %{"row" => &1}})
 }
 ```
 
+The queue runs two jobs at a time, so 40 jobs take a few seconds. This cell waits until every row is logged.
+
 ```elixir
-Process.sleep(2_000)
-{length(Demo.Log.entries()), Demo.Log.entries()}
+:ok = Demo.await_log(40, 15_000)
+{length(Demo.Log.entries()), Enum.take(Demo.Log.entries(), 3)}
 ```
 
 ## 11. Pruning
 
-Terminal jobs are removed after `retention_period` (3s here).
+The pruner deletes `completed`, `cancelled` and `discarded` jobs after `retention_period`, here 3 seconds, and checks every `prune_interval`, here 2 seconds. `dead` jobs are kept.
 
 ```elixir
 {:ok, job} =
@@ -485,6 +528,8 @@ Terminal jobs are removed after `retention_period` (3s here).
 
 {:ok, _} = Demo.await(job.id, :completed)
 Process.sleep(6_000)
+
+# {:error, :not_found}: the pruner has deleted the job.
 Kathikon.fetch(job.id)
 ```
 
@@ -496,6 +541,44 @@ Demo.job_table(Kathikon.all())
 
 ```elixir
 Kathikon.all() |> Enum.frequencies_by(& &1.state)
+```
+
+## 13. Unique jobs
+
+`Demo.MediaWorker` hashes only `media_id`. A second insert with the same `media_id` inside 60 seconds returns the existing job instead of a new one. The queue is paused so both inserts see the first job before it runs.
+
+An insert-level `unique:` is merged over the worker's options, so `unique: [on_conflict: :error]` keeps the worker's criteria and period, and only changes what a conflict returns.
+
+```elixir
+:ok = Kathikon.pause_queue(:default)
+Demo.Log.clear()
+
+{:ok, first} = Kathikon.insert(Demo.MediaWorker, %{"media_id" => 7, "source" => "upload"})
+{:ok, second} = Kathikon.insert(Demo.MediaWorker, %{"media_id" => 7, "source" => "retry button"})
+conflict = Kathikon.insert(Demo.MediaWorker, %{"media_id" => 7}, unique: [on_conflict: :error])
+{:ok, other} = Kathikon.insert(Demo.MediaWorker, %{"media_id" => 8})
+
+:ok = Kathikon.resume_queue(:default)
+
+%{
+  coalesced: second.id == first.id,
+  on_conflict_error: conflict,
+  different_media_is_new: other.id != first.id
+}
+```
+
+A completed job still blocks a duplicate until it is pruned or the period ends, whichever comes first. The insert returns the completed job and Kathikon logs a warning, because no new work will run.
+
+This cell is self-contained and runs in well under a second. Terminal jobs are pruned after `retention_period`, which is 3s in this notebook (7 days by default), so a completed job from an earlier cell may already be gone and its unique index row with it.
+
+```elixir
+Demo.Log.clear()
+
+{:ok, done} = Kathikon.insert(Demo.MediaWorker, %{"media_id" => 9})
+{:ok, _} = Demo.await(done.id, :completed)
+{:ok, again} = Kathikon.insert(Demo.MediaWorker, %{"media_id" => 9})
+
+{again.id == done.id, again.state, Demo.Log.entries()}
 ```
 
 ## Cleanup

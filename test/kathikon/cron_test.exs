@@ -175,8 +175,7 @@ defmodule Kathikon.CronTest do
       if Process.alive?(tick), do: GenServer.stop(tick)
     end)
 
-    Process.sleep(120)
-    assert Storage.all() != []
+    assert wait_until(fn -> Storage.all() != [] end, 2_000)
     assert :ok = Cron.cancel(id)
   end
 
@@ -198,5 +197,18 @@ defmodule Kathikon.CronTest do
     assert {:ok, schedules} = Cron.list()
     assert Enum.count(schedules, &(&1.id == "digest")) == 1
     assert :ok = Cron.cancel("digest")
+  end
+
+  defp wait_until(fun, timeout) do
+    deadline = System.monotonic_time(:millisecond) + timeout
+    do_wait_until(fun, deadline)
+  end
+
+  defp do_wait_until(fun, deadline) do
+    cond do
+      fun.() -> true
+      System.monotonic_time(:millisecond) > deadline -> false
+      true -> Process.sleep(20) && do_wait_until(fun, deadline)
+    end
   end
 end

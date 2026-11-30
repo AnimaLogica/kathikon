@@ -4,6 +4,7 @@ defmodule Kathikon.Storage.Mnesia.IntegrationTest do
   use ExUnit.Case, async: false
 
   @moduletag :integration
+  @moduletag :mnesia_only
 
   alias Kathikon.{Job, Storage}
   alias Kathikon.Storage.Mnesia

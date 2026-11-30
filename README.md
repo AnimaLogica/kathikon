@@ -5,29 +5,86 @@
 [![Hex version](https://img.shields.io/hexpm/v/kathikon.svg)](https://hex.pm/packages/kathikon)
 [![Hex Docs](https://img.shields.io/badge/hex-docs-8A33A3.svg)](https://hexdocs.pm/kathikon)
 
-**Kathikon** (Greek: καθήκον - duty, obligation) is a BEAM-native durable job queue and task execution platform for Elixir.
+**Kathikon** (Greek: καθήκον, "duty" or "obligation") is a BEAM-native durable job queue for Elixir.
 
-Jobs are treated as durable obligations that must eventually be fulfilled: completed, retried, cancelled, or discarded - but never silently lost.
+A job is a durable obligation. It ends completed, retried, cancelled or discarded, and is not silently lost.
 
-Kathikon uses **Mnesia** as its coordination store and **OTP** as its execution substrate. No PostgreSQL, Redis, RabbitMQ, or external brokers are required.
+Kathikon stores jobs in **Mnesia** by default and runs them on **OTP** supervisors. It needs no PostgreSQL, Redis or message broker. If you already run PostgreSQL or MySQL, the optional [Ecto backend](docs/guides/ecto-backend.md) stores jobs there instead, so several nodes and scripts share one queue. SQLite works too, for a single node.
+
+## Features
+
+### Core queue
+
+1. **Durable jobs in Mnesia.** Jobs are stored in Mnesia by default, so no PostgreSQL, Redis, or broker is needed.
+2. **Explicit job state machine.** There are 11 states: `scheduled`, `available`, `claimed`, `running`, `waiting_for_children`, `retryable`, `completed`, `failed`, `dead`, `discarded`, and `cancelled`.
+3. **Workers.** `use Kathikon.Worker` with `perform/1`. Return values are `:ok`, `{:ok, value}`, `{:sleep, seconds}`, `{:discard, reason}`, `{:retry, reason}`, and `{:error, reason}`.
+4. **Queues and concurrency.** Each queue has its own concurrency and one dispatcher. You can pause and resume a single queue or all queues.
+5. **Priority and retries.** Jobs have a `priority` and a `max_attempts` limit.
+6. **Cancel.** A job that has not started can be cancelled with `Kathikon.cancel/2`.
+7. **Durable history.** Each job keeps a history of its state transitions.
+8. **Dead jobs.** A job that used all its attempts is `:dead`. `dead_jobs/1` lists them, `retry_dead/2` inserts a new job from one and `discard_dead/2` clears one.
+9. **Job uniqueness (v0.5.0).** `unique:` on a worker or on `insert/3` coalesces duplicates. The `criteria:` function picks the key, and `on_conflict: :error` can reject duplicates instead. Coalescing emits telemetry, and a warning is logged when the existing job has already completed.
+
+### Bulk and workflows
+
+10. **Bulk insert.** `insert_many/2` writes chunks with partial success and per-index errors.
+11. **Streaming batches.** `Kathikon.Batch.open/2`, `append/2`, and `close/1` add children incrementally without holding every spec in memory.
+12. **Parent/child batches.** Fan-out and fan-in workflows, with batch telemetry.
+
+### Scheduling
+
+13. **One-time and recurring schedules.** `Kathikon.schedule/3` accepts `at:`, `in:`, or `cron:`.
+14. **Cron.** Five-field expressions where each field is `*` or one integer, matched in the configured time zone. Schedules can be updated at runtime.
+15. **Scheduler adapters.** A built-in scheduler, plus an optional Quantum adapter.
+16. **Promoter.** Moves due scheduled jobs to `available`.
+
+### Retention and storage
+
+17. **Pruner.** Deletes `completed`, `cancelled` and `discarded` jobs after `retention_period`, with their history and uniqueness entry. `dead` jobs stay until you discard them.
+18. **Storage behaviour.** Mnesia is the default. Optional callbacks cover bulk writes (`insert_jobs/2`), unique inserts (`insert_unique/2`), paginated listing (`list_jobs_page/1`), batches and schedules.
+19. **Ecto backend (v0.6.0).** `Kathikon.Storage.Ecto` stores jobs in PostgreSQL, MySQL 8 or SQLite through your repo. Claims use `FOR UPDATE SKIP LOCKED` (SQLite uses one writer), uniqueness uses a fingerprint column and a per-fingerprint lock, and a job enqueued from `mix run` or `eval` is picked up by the running app.
+
+### Operations and observability
+
+20. **Dashboard facade.** `Kathikon.Dashboard` gives queue summaries, job lists, and bulk control for UIs and RPC.
+21. **Remote ops.** `Kathikon.Dashboard.RPC` makes whitelisted calls over Erlang distribution.
+22. **CLI.** `mix kathikon.ops` provides `summary`, `jobs`, `show`, `pause`, `resume`, `cancel`, `retry`, `rerun`, `purge`, and `prune`.
+23. **Phoenix LiveDashboard page.** `Kathikon.LiveDashboard.Page` covers queue health, pause and resume, cancel, filter, search, retry, and paginated lists.
+24. **Reporting.** `Kathikon.Report` provides queue and job summaries.
+25. **Telemetry.** Events are under `[:kathikon, ...]`, with a default logger you can attach.
+26. **Examples and a livebook.** Runnable scripts in `examples/` and an interactive demo in `livebooks/`.
+
+### Not built yet
+
+- **Lifeline.** `Kathikon.Lifeline` is a placeholder that returns `{:error, :not_implemented}`. A job left `:running` by a stopped node stays that way until you act on it.
+- **Leases and distributed coordination.** Planned for v0.7.0.
+- **Later:** MongoDB and SQS backends, workflows, dynamic queues, rate limits and a stable API.
 
 ## Status
 
+**v0.6.0 - Ecto storage backend**
+
+- `Kathikon.Storage.Ecto` stores jobs in PostgreSQL 14+, MySQL 8 or SQLite 3.35+ through your Ecto repo; Mnesia stays the default
+- On PostgreSQL and MySQL claims use `FOR UPDATE SKIP LOCKED`, so several nodes can share a queue; SQLite is for one node. Uniqueness uses a fingerprint column and a per-fingerprint lock
+- A migration module you call from your own migration, plus `autostart: false` and `{Kathikon, []}` to start after the repo
+- `dispatch: false` lets a script enqueue without running jobs
+- One storage contract test suite runs against both backends
+
 **v0.5.0 - Job uniqueness**
 
-- `use Kathikon.Worker, unique: [period:, criteria: fun]` and `insert/3` `:unique` opts
+- `use Kathikon.Worker, unique: [period:, criteria: fun]` and the `:unique` option of `insert/3`, `insert_many/2` and `schedule/3`; insert-level options merge over the worker's
 - Duplicate enqueues coalesce to the existing in-flight or completed job; `criteria:` picks what counts as a duplicate, and `[:kathikon, :job, :coalesced]` reports each coalesce
 - Mnesia `:kathikon_unique` fingerprint index
 
 **v0.4.0 - Bulk job submission**
 
-- `Kathikon.insert_many/2` — chunked enqueue of independent jobs
-- `Kathikon.Batch.open/2`, `append/2`, and `close/1` — stream map/reduce children without holding every spec in memory
+- `Kathikon.insert_many/2` is a chunked enqueue of independent jobs
+- `Kathikon.Batch.open/2`, `append/2` and `close/1` stream map and reduce children without holding every spec in memory
 - Storage `insert_jobs/2`, implemented transactionally by Mnesia
 
 **v0.3.0 - LiveDashboard**
 
-- `Kathikon.LiveDashboard.Page` — Kathikon tab in Phoenix LiveDashboard
+- `Kathikon.LiveDashboard.Page` adds a Kathikon tab to Phoenix LiveDashboard
 - Pause, resume, cancel, filter, search, retry, and paginated job lists
 - Phoenix setup guide, Playground demo, and Livebook
 
@@ -36,7 +93,7 @@ Kathikon uses **Mnesia** as its coordination store and **OTP** as its execution 
 **v0.2.1 - Operations tooling**
 
 - `Kathikon.Dashboard` - inspect and control facade for UIs and RPC
-- `mix kathikon.ops` - terminal CLI (`summary`, `jobs`, pause/resume, retry, purge, …)
+- `mix kathikon.ops` is a terminal CLI (`summary`, `jobs`, pause and resume, retry, purge and more)
 - Remote ops over Erlang distribution (`Kathikon.Dashboard.RPC`)
 
 **v0.2.0 - Control, scheduling, batches, and correctness**
@@ -55,12 +112,12 @@ Previous: **v0.1.0 - Phase 1: Durable Job Queue**
 ```elixir
 def deps do
   [
-    {:kathikon, "~> 0.5.0"}
+    {:kathikon, "~> 0.6.0"}
   ]
 end
 ```
 
-The [Quick start](docs/guides/quick-start.md) guide covers configuration, a worker, and the first job (v0.5.0). A short version:
+The [Quick start](docs/guides/quick-start.md) guide covers configuration, a worker and a first job. In short:
 
 Define a worker:
 
@@ -101,7 +158,7 @@ Enqueue jobs:
   )
 ```
 
-Cancel a pending job:
+Cancel a job that has not started:
 
 ```elixir
 {:ok, job} = Kathikon.cancel(job_id)
@@ -112,38 +169,51 @@ Cancel a pending job:
 ```
 Kathikon.Supervisor
 ├── Registry
-├── Kathikon.Queue (DynamicSupervisor)
-│   └── Kathikon.Dispatcher (one per queue)
+├── Kathikon.QueueControl
+├── Kathikon.Queue.Supervisor (rest_for_one)
+│   ├── Kathikon.Queue (DynamicSupervisor)
+│   │   └── Kathikon.Dispatcher (one per queue)
+│   └── Kathikon.Queue.Starter
 ├── Kathikon.Scheduler.Promoter
-└── Kathikon.Pruner
+├── Kathikon.Pruner
+└── Kathikon.Scheduler.BuiltIn.Tick (cron)
 ```
 
 | Module | Role |
 |--------|------|
-| `Kathikon.Job` | Job struct and state machine |
+| `Kathikon.Job` | The job struct. `Kathikon.Job.StateMachine` holds the transition rules |
 | `Kathikon.Worker` | Worker behaviour (`perform/1`) |
-| `Kathikon.Storage` | Storage behaviour (default: `Kathikon.Storage.Mnesia`) |
-| `Kathikon.Dashboard` | Ops facade - queue summary, job lists, bulk control |
-| `Kathikon.Report` | Queue/job reporting helpers |
-| `Kathikon.Batch` | Fan-out/fan-in batch workflows |
-| `Kathikon.Scheduler.Promoter` | Promotes scheduled jobs to available |
+| `Kathikon.Storage` | Storage behaviour. Backends: `Kathikon.Storage.Mnesia` (default) and `Kathikon.Storage.Ecto` |
+| `Kathikon.Dashboard` | Ops facade: queue summary, job lists and bulk control |
+| `Kathikon.Report` | Queue and job summaries |
+| `Kathikon.Batch` | Parent and child jobs with a continuation job |
+| `Kathikon.Scheduler.Promoter` | Makes due scheduled jobs available |
 | `Kathikon.Pruner` | Enforces retention on terminal jobs |
 | `Kathikon.Telemetry` | `[:kathikon, ...]` telemetry events |
 
 ## Job states
 
 ```
-scheduled → available → claimed → running → completed
-                    ↘           ↘ retryable → available
-                      cancelled   failed → dead
+scheduled -> available -> claimed -> running -> completed
+
+scheduled, available, claimed -> cancelled
+running -> retryable -> claimed (after the backoff)
+running -> failed -> dead
+running -> discarded
+dead -> discarded (discard_dead/2)
+running -> scheduled (sleep)
+running -> waiting_for_children -> completed or failed
 ```
+
+`Kathikon.Job.StateMachine` lists every allowed transition. See [Job lifecycle](docs/job_lifecycle.md).
 
 ## Telemetry
 
 Kathikon emits standard telemetry events. See [Telemetry guide](docs/guides/telemetry-and-observability.md) for the full list. Highlights:
 
-- Job: `[:kathikon, :job, :inserted]`, `:coalesced`, `:claimed`, `:started`, `:completed`, `:failed`, `:sleep`, `:retry`, `:discard`, `:cancel`, `:dead`, `:prune`
-- Runtime: `[:kathikon, :scheduler, :tick]`, `[:kathikon, :scheduler, :fired]`, `[:kathikon, :pruner, :tick]`, `[:kathikon, :dispatcher, :poll]`
+- Job: `[:kathikon, :job, :inserted]`, `:coalesced`, `:claimed`, `:started`, `:completed`, `:failed`, `:sleep`, `:retry`, `:discard`, `:cancel`, `:dead` and `:prune`
+- Bulk: `[:kathikon, :job, :inserted_many]` once per `insert_many/2` chunk
+- Runtime: `[:kathikon, :scheduler, :tick]`, `[:kathikon, :scheduler, :cron_tick]`, `[:kathikon, :scheduler, :fired]`, `[:kathikon, :pruner, :tick]`, `[:kathikon, :dispatcher, :poll]`
 
 Attach the default logger in development:
 
@@ -159,27 +229,35 @@ Kathikon.Telemetry.attach_default_logger()
 | `:poll_interval` | `200` | Dispatcher poll interval (ms) |
 | `:scheduler_interval` | `1000` | Scheduler tick interval (ms) |
 | `:prune_interval` | `60000` | Pruner tick interval (ms) |
-| `:retention_period` | `7 days` | How long to keep terminal jobs (ms) |
+| `:retention_period` | `7 days` | How long the pruner keeps terminal jobs (ms) |
 | `:max_attempts` | `20` | Default retry limit |
 | `:storage_backend` | `Kathikon.Storage.Mnesia` | Storage implementation |
-| `:mnesia_copies` | `:auto` | Mnesia storage: `:ram`, `:disc`, or `:auto` (`ram` on `nonode@nohost` and Livebook nodes) |
+| `:repo` | none | Ecto repo, for `Kathikon.Storage.Ecto` |
+| `:autostart` | `true` | Start Kathikon with the application. `false` to start it from your own supervision tree |
+| `:dispatch` | `true` | Run dispatchers on this node. `false` for scripts that only enqueue |
+| `:mnesia_copies` | `:auto` | Mnesia storage: `:ram`, `:disc` or `:auto` (`ram` on `nonode@nohost` and Livebook nodes) |
+
+[Configuration](docs/guides/configuration.md) lists every key.
 
 ## Examples
 
-Runnable scripts under `examples/` (use `mix run examples/<name>.exs`):
+Runnable scripts under `examples/`. Run one with `mix run examples/<name>.exs`:
 
 | Script | Demonstrates |
 |--------|----------------|
 | [basic_worker.exs](examples/basic_worker.exs) | Insert and poll status |
 | [scheduled_job.exs](examples/scheduled_job.exs) | `schedule` with `:at` / `:in` |
 | [dead_letter_retry.exs](examples/dead_letter_retry.exs) | Failures, dead letter, rerun |
-| [batch_fanout_fanin.exs](examples/batch_fanout_fanin.exs) | Parent/child batches |
+| [batch_fanout_fanin.exs](examples/batch_fanout_fanin.exs) | Parent and child batches |
+| [bulk_enqueue.exs](examples/bulk_enqueue.exs) | `insert_many/2` |
+| [benchmark_bulk_enqueue.exs](examples/benchmark_bulk_enqueue.exs) | `insert/3` against `insert_many/2` |
+| [live_dashboard_ops.exs](examples/live_dashboard_ops.exs) | Control panel and LiveDashboard in Phoenix Playground |
 | [reporting.exs](examples/reporting.exs) | `Kathikon.Report` summaries |
 | [quantum_scheduler_adapter.exs](examples/quantum_scheduler_adapter.exs) | Optional Quantum scheduler |
 
 ## Operations CLI
 
-Inspect and control a running node from the terminal:
+Inspect and control a node from the terminal:
 
 ```bash
 mix kathikon.ops summary
@@ -203,9 +281,9 @@ See [Management API](docs/management_api.md) and `Kathikon.Dashboard` docs.
 | v0.2.0 | Control, scheduling, batches, and correctness (done) |
 | v0.2.1 | Operations tooling: Dashboard facade, CLI, and RPC (done) |
 | v0.3.0 | LiveDashboard page for a Phoenix app (done) |
-| v0.4.0 | Bulk job submission (chunked insert) |
-| v0.5.0 | Job uniqueness (`criteria:` functions, Oban-style default states) |
-| v0.6.0 | Ecto storage backend (PostgreSQL) |
+| v0.4.0 | Bulk job submission, chunked insert (done) |
+| v0.5.0 | Job uniqueness with `criteria:` functions (done) |
+| v0.6.0 | Ecto storage backend (PostgreSQL, MySQL, SQLite) (done) |
 | v0.7.0 | Distributed coordination: leases, lifeline, worker ownership |
 | later | Workflows/DAGs, MongoDB, SQS, dynamic queues, rate limits, stable API |
 
@@ -218,14 +296,15 @@ mix docs
 open doc/index.html
 ```
 
-- **[Documentation index](docs/documentation.md)** - guides and module reference (source)
-- [CHANGELOG](CHANGELOG.md) - release history
+- **[Documentation index](docs/documentation.md)**: guides and module reference
+- [CHANGELOG](CHANGELOG.md): release history
 - [Quick start](docs/guides/quick-start.md)
+- [Ecto backend (PostgreSQL, MySQL, SQLite)](docs/guides/ecto-backend.md)
 - [LiveDashboard in a Phoenix app](docs/guides/live-dashboard.md)
+- [Deploying](docs/guides/deploying.md) - Mnesia directory, node names, backups
 - [Module reference](docs/reference/modules.md)
 - [Configuration](docs/guides/configuration.md)
 - [Interactive demo (Livebook)](livebooks/kathikon_demo.livemd)
-
 
 ## License
 

@@ -3,9 +3,14 @@ defmodule Kathikon.Storage.Mnesia.FacadeTest do
 
   alias Kathikon.{Job, Storage}
 
+  # These tests call the storage functions directly. Pause the queues so the
+  # running dispatchers do not claim the jobs first.
   setup do
     Storage.setup()
     Storage.clear_jobs!()
+    queues = Kathikon.Config.queue_names()
+    Enum.each(queues, &Kathikon.pause_queue/1)
+    on_exit(fn -> Enum.each(queues, &Kathikon.resume_queue/1) end)
     :ok
   end
 
@@ -37,6 +42,10 @@ defmodule Kathikon.Storage.Mnesia.FacadeTest do
   end
 
   test "promote_scheduled promotes due jobs" do
+    # The runtime promoter ticks every 50 ms and would race this call for the job.
+    :ok = :sys.suspend(Kathikon.Scheduler.Promoter)
+    on_exit(fn -> :sys.resume(Kathikon.Scheduler.Promoter) end)
+
     now = DateTime.utc_now()
 
     job =

@@ -20,6 +20,10 @@ defmodule Kathikon.CoverageTest do
     end
 
     test "claim and claim_available start running jobs" do
+      # A live dispatcher would claim these fixtures on a slower backend.
+      Kathikon.pause_queue(:default)
+      on_exit(fn -> Kathikon.resume_queue(:default) end)
+
       job =
         Job.build(Kathikon.Workers.SuccessWorker, %{}, queue: :default)
         |> Map.put(:state, :available)
@@ -130,6 +134,7 @@ defmodule Kathikon.CoverageTest do
   end
 
   describe "Storage facade" do
+    @tag :mnesia_only
     test "backend helpers and lifecycle delegation" do
       assert Storage.backend() == Kathikon.Storage.Mnesia
 
@@ -199,6 +204,7 @@ defmodule Kathikon.CoverageTest do
       assert {:error, :not_claimable} = Storage.claim_job(scheduled.id, claimant)
     end
 
+    @tag :mnesia_only
     test "claim_available_jobs, complete, fail, retry, cancel, discard, and move_to_dead" do
       claimant = %{
         node: node(),
@@ -272,6 +278,7 @@ defmodule Kathikon.CoverageTest do
       assert dead.state == :dead
     end
 
+    @tag :mnesia_only
     test "list_jobs filters and batch or schedule storage helpers" do
       job =
         Job.build(Kathikon.Workers.SuccessWorker, %{}, queue: :emails)
@@ -449,6 +456,7 @@ defmodule Kathikon.CoverageTest do
       end
     end
 
+    @tag :mnesia_only
     test "batch results, retry_failed, and cancelled children" do
       assert {:error, :not_found} = Batch.status("missing")
 
@@ -540,6 +548,7 @@ defmodule Kathikon.CoverageTest do
       assert :ok = BuiltIn.cancel_schedule(schedule_id)
     end
 
+    @tag :mnesia_only
     test "invalid cron expressions are ignored" do
       schedule = %{
         id: "bad-cron",

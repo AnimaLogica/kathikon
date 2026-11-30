@@ -2,7 +2,7 @@
 
 Delay job execution with `schedule_in` or `schedule_at`. Scheduled jobs start in the `:scheduled` state until the scheduler promotes them to `:available`.
 
-## schedule_in — relative delay
+## schedule_in: a relative delay
 
 Run a job N seconds from now:
 
@@ -16,6 +16,10 @@ job.state         # :scheduled
 job.scheduled_at  # ~1 hour from insert time
 ```
 
+## Time zone
+
+Kathikon stores all timestamps in UTC. A time zone other than UTC needs a time zone database:
+
 ```elixir
 # config/config.exs
 config :elixir, :time_zone_database, Tzdata.TimeZoneDatabase
@@ -23,43 +27,43 @@ config :elixir, :time_zone_database, Tzdata.TimeZoneDatabase
 config :kathikon, timezone: "America/New_York"
 ```
 
-Kathikon stores all timestamps in UTC. The configured timezone affects:
+The configured time zone affects:
 
-- Cron expressions and presets (`@daily` = local midnight)
-- `schedule_at` when given as `NaiveDateTime` (wall clock in that zone)
-- Scheduler `at:` option (same rules as `schedule_at`)
+- Cron expressions and presets. `@daily` is local midnight.
+- `:schedule_at` given as a `NaiveDateTime`, read as wall-clock time in that zone.
+- The `:at` option of `Kathikon.Scheduler.schedule/3`, with the same rule.
 
-`:schedule_in` is duration-based and unaffected by timezone.
+`:schedule_in` is a duration and does not depend on the time zone.
 
-## schedule_at — absolute time
+## schedule_at: an absolute time
 
-Run at a specific time in the configured timezone (or pass an explicit UTC `DateTime`):
+Run at a given time. A `NaiveDateTime` is read in the configured time zone. A `DateTime` keeps its own zone:
 
 ```elixir
-# Wall clock in config :kathikon, timezone (e.g. America/New_York)
+# Wall clock in the configured time zone, for example America/New_York
 {:ok, job} =
   Kathikon.insert(MyApp.Workers.SendReminder, %{"user_id" => "42"},
     schedule_at: ~N[2026-12-25 09:00:00]
   )
 
-# Explicit UTC still works
+# An explicit UTC time
 {:ok, job} =
   Kathikon.insert(MyApp.Workers.SendReminder, %{"user_id" => "42"},
     schedule_at: ~U[2026-12-25 14:00:00Z]
   )
 ```
 
-If `schedule_at` is **in the past**, the job is inserted as `:available` immediately.
+A `:schedule_at` in the past starts the job as `:available`. If you give both `:schedule_at` and `:schedule_in`, `:schedule_at` wins.
 
 ## How promotion works
 
-`Kathikon.Scheduler.Promoter` ticks every `scheduler_interval` ms (default `1000`). On each tick it runs `Storage.promote_scheduled/1`, which in a **single Mnesia transaction**:
+`Kathikon.Scheduler.Promoter` ticks every `scheduler_interval` ms (default `1000`). On each tick it calls `Kathikon.Storage.promote_scheduled/1`, which in one storage transaction:
 
-1. Finds all `:scheduled` jobs where `scheduled_at <= now`
-2. Sets `state: :available` and `available_at: now`
-3. Returns the count promoted
+1. Finds every `:scheduled` job with `scheduled_at <= now`.
+2. Sets `state: :available` and `available_at: now` on each.
+3. Returns the number promoted.
 
-Batch promotion prevents sibling scheduled jobs from becoming claimable one-by-one in priority order before their peers are ready.
+Promoting all due jobs at once keeps jobs that become due together from being claimed one by one in priority order before their peers are ready.
 
 ## Inspecting scheduled jobs
 
@@ -96,12 +100,11 @@ See [Cancellation](cancellation.md).
 config :kathikon, scheduler_interval: 1_000   # ms between promotion ticks
 ```
 
-Lower values reduce scheduling latency; higher values reduce Mnesia load.
+A lower value cuts the delay between a job's due time and its promotion. A higher value cuts load on the storage backend. A job can start up to one interval late.
 
 ## Recurring cron
 
-Register jobs that run on a cron schedule. Schedules are stored in Mnesia and
-evaluated every `scheduler_interval` ms by `Kathikon.Scheduler.BuiltIn.Tick`.
+Register jobs that run on a cron schedule. Schedules are stored in the storage backend and checked every `scheduler_interval` ms by `Kathikon.Scheduler.BuiltIn.Tick`.
 
 ```elixir
 {:ok, id} =
@@ -114,7 +117,7 @@ evaluated every `scheduler_interval` ms by `Kathikon.Scheduler.BuiltIn.Tick`.
 Preset macros: `@hourly`, `@daily`, `@midnight`, `@weekly`, `@monthly`, `@yearly`, `@annually`.
 All presets use the configured `timezone` (e.g. `@daily` = local midnight).
 
-Each tick enqueues a durable Kathikon job when the expression matches.
+When an expression matches, the tick inserts a normal Kathikon job. A schedule fires at most once per minute.
 
 ### Update at runtime
 
@@ -135,15 +138,17 @@ on the next tick.
 :ok = Kathikon.Cron.cancel(id)
 ```
 
-Cron uses a minimal 5-field parser (`minute hour dom month dow`). For production
-recurring schedules, consider `Kathikon.Scheduler.Quantum` — see `docs/quantum_adapter.md`.
+## Cron limits
 
-## Not yet available
+The built-in parser reads five fields (`minute hour day-of-month month day-of-week`). Each field is `*` or one integer. Ranges (`1-5`), steps (`*/15`), lists (`1,15`), names (`MON`) and per-schedule time zones are not supported, and such an expression returns `{:error, :invalid_cron}`. All five fields must match, which differs from Vixie cron. `Kathikon.Cron.Expression` has the details, including daylight saving behavior.
 
-**Advanced cron** — ranges, lists, and per-schedule time zones are not supported by the built-in parser.
-Use a single application timezone via `config :kathikon, timezone: ...`.
+The optional [Quantum adapter](../quantum_adapter.md) checks expressions with the same parser.
+
+## Cron on several nodes
+
+Every node runs the cron tick. Each run of a schedule still fires once: the tick inserts the job and records the run in one transaction while it holds a lock on the schedule, so a node that ticks at the same moment waits and then finds the run already fired. If the insert fails, the whole run is rolled back and the next tick tries again. Changing a schedule with `Kathikon.Cron.update/2` takes the same lock. This holds on Mnesia and on every database of the Ecto backend. A custom storage backend gets it by implementing `c:Kathikon.Storage.lock_schedule/2`.
 
 ## Related
 
-- [Module reference: Kathikon.Scheduler.Promoter](../reference/modules.md#kathikonschedulerpromoter)
+- `Kathikon.Scheduler.Promoter`
 - [Cancellation](cancellation.md)

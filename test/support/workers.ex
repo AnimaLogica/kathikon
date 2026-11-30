@@ -16,6 +16,24 @@ defmodule Kathikon.Workers.UniqueMediaWorker do
   def perform(_job), do: :ok
 end
 
+defmodule Kathikon.Workers.InvalidReturnWorker do
+  @moduledoc false
+  use Kathikon.Worker
+
+  # Deliberately outside the documented return values.
+  @impl true
+  def perform(_job), do: :nope
+end
+
+defmodule Kathikon.Workers.UniqueTrueWorker do
+  @moduledoc false
+  # Invalid worker-level option, checked on the first insert.
+  use Kathikon.Worker, unique: true
+
+  @impl true
+  def perform(_job), do: :ok
+end
+
 defmodule Kathikon.Workers.UniqueDisabledWorker do
   @moduledoc false
   use Kathikon.Worker, unique: false
@@ -24,11 +42,19 @@ defmodule Kathikon.Workers.UniqueDisabledWorker do
   def perform(_job), do: :ok
 end
 
-# A storage backend that does not implement the optional insert_unique/2
-# callback, so Kathikon.Storage falls back to plain insert/1.
+# A storage backend without the optional insert_unique/2 and insert_jobs/2
+# callbacks: unique inserts are refused, plain inserts use insert/1.
 defmodule Kathikon.Test.BackendWithoutUnique do
   @moduledoc false
   defdelegate insert(job), to: Kathikon.Storage.Mnesia
+end
+
+# A storage backend with insert_unique/2 but no insert_jobs/2, so the
+# insert_jobs fallback must route unique jobs through insert_unique/2.
+defmodule Kathikon.Test.BackendWithoutInsertJobs do
+  @moduledoc false
+  defdelegate insert(job), to: Kathikon.Storage.Mnesia
+  defdelegate insert_unique(job, unique), to: Kathikon.Storage.Mnesia
 end
 
 defmodule Kathikon.Workers.UniqueByWorker do

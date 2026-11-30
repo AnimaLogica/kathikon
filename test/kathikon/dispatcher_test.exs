@@ -97,6 +97,24 @@ defmodule Kathikon.DispatcherTest do
     poll_and_await(dispatcher, test_pid)
   end
 
+  test "an undocumented worker return fails the job with :invalid_return", %{
+    dispatcher: dispatcher,
+    queue: queue
+  } do
+    work = job(Kathikon.Workers.InvalidReturnWorker, %{}, queue: queue)
+    {running, test_pid} = expect_claim_and_start(work, queue)
+
+    Mox.expect(@mock, :fail_job, fn id, {:invalid_return, :nope}, _meta ->
+      assert id == work.id
+      send(test_pid, {:dispatcher_done, :invalid_return})
+      {:ok, %{running | state: :retryable, attempts: 1}}
+    end)
+
+    poll_and_await(dispatcher, test_pid)
+    _ = :sys.get_state(dispatcher)
+    assert Process.alive?(dispatcher)
+  end
+
   test "handles worker exceptions", %{dispatcher: dispatcher, queue: queue} do
     work = job(Kathikon.Workers.RaiseWorker, %{}, queue: queue)
     {running, test_pid} = expect_claim_and_start(work, queue)

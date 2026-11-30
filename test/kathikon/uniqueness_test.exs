@@ -4,12 +4,27 @@ defmodule Kathikon.UniquenessTest do
   import ExUnit.CaptureLog
 
   alias Kathikon.{Job, Scheduler, Storage, TestSupport, Unique}
-  alias Kathikon.Test.BackendWithoutUnique
+  alias Kathikon.Test.{BackendWithoutInsertJobs, BackendWithoutUnique, EctoSupport}
+
+  # The setup pins retention to one day; this is one second past it.
+  @retention_ms :timer.hours(24)
+  @past_retention div(@retention_ms, 1000) + 1
 
   setup do
     TestSupport.ensure_runtime!()
     Kathikon.pause_queue(:default)
     Storage.clear_jobs!()
+
+    previous = Application.fetch_env(:kathikon, :retention_period)
+    Application.put_env(:kathikon, :retention_period, @retention_ms)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:kathikon, :retention_period, value)
+        :error -> Application.delete_env(:kathikon, :retention_period)
+      end
+    end)
+
     :ok
   end
 
@@ -205,6 +220,111 @@ defmodule Kathikon.UniquenessTest do
     end
   end
 
+  describe "telemetry on every insert path" do
+    setup do
+      parent = self()
+      id = "kathikon-paths-#{System.unique_integer([:positive])}"
+
+      :telemetry.attach_many(
+        id,
+        [
+          [:kathikon, :job, :inserted],
+          [:kathikon, :job, :coalesced],
+          [:kathikon, :job, :inserted_many],
+          [:kathikon, :scheduler, :fired]
+        ],
+        fn [:kathikon | event], measurements, meta, _ ->
+          send(parent, {:telemetry, event, measurements, meta})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(id) end)
+      :ok
+    end
+
+    test "insert_many chunk events count written rows and coalesced specs" do
+      spec = {Kathikon.Workers.SuccessWorker, %{"id" => 701}, [unique: [period: 60]]}
+
+      assert {:ok, %{inserted: 3, coalesced: 2}} = Kathikon.insert_many(List.duplicate(spec, 3))
+
+      assert_receive {:telemetry, [:job, :inserted_many], %{count: 1, coalesced: 2}, %{}}
+      refute_received {:telemetry, [:job, :inserted], _, _}
+      refute_received {:telemetry, [:job, :coalesced], _, _}
+    end
+
+    test "insert_many per_job telemetry emits one event per spec" do
+      spec = {Kathikon.Workers.SuccessWorker, %{"id" => 702}, [unique: [period: 60]]}
+
+      assert {:ok, %{ids: [id, id, id]}} =
+               Kathikon.insert_many(List.duplicate(spec, 3), telemetry: :per_job)
+
+      assert_receive {:telemetry, [:job, :inserted], %{}, %{job_id: ^id}}
+
+      for _ <- 1..2 do
+        assert_receive {:telemetry, [:job, :coalesced], %{count: 1},
+                        %{job_id: ^id, submitted_queue: :default}}
+      end
+
+      refute_received {:telemetry, [:job, :inserted], _, _}
+    end
+
+    test "insert_many pairs results correctly when a spec in the chunk errors" do
+      unique = [period: 60, on_conflict: :error]
+      dup = {Kathikon.Workers.SuccessWorker, %{"id" => 703}, [unique: unique]}
+      other = {Kathikon.Workers.SuccessWorker, %{"id" => 704}, [unique: [period: 60]]}
+
+      assert {:ok, %{inserted: 2, coalesced: 0, errors: [{1, :unique}]}} =
+               Kathikon.insert_many([dup, dup, other], telemetry: :per_job)
+
+      assert_receive {:telemetry, [:job, :inserted_many], %{count: 2, coalesced: 0}, %{}}
+      refute_received {:telemetry, [:job, :coalesced], _, _}
+    end
+
+    test "schedule_once twice with a unique worker coalesces and fires once" do
+      args = %{"media_id" => 705}
+
+      assert {:ok, id} =
+               Scheduler.BuiltIn.schedule_once(Kathikon.Workers.UniqueMediaWorker, args, in: 3600)
+
+      assert_receive {:telemetry, [:job, :inserted], %{}, %{job_id: ^id}}
+      assert_receive {:telemetry, [:scheduler, :fired], %{count: 1}, %{job_id: ^id}}
+
+      assert {:ok, ^id} =
+               Scheduler.BuiltIn.schedule_once(Kathikon.Workers.UniqueMediaWorker, args, in: 3600)
+
+      assert_receive {:telemetry, [:job, :coalesced], %{count: 1}, %{job_id: ^id}}
+      refute_received {:telemetry, [:scheduler, :fired], _, _}
+    end
+
+    test "cron runs that hit a unique duplicate are marked fired without a fired event" do
+      now = ~U[2026-06-22 09:00:00Z]
+      args = %{"media_id" => 706}
+
+      ids =
+        for opts <- [[], [], [unique: [on_conflict: :error]]] do
+          {:ok, id} =
+            Kathikon.Cron.insert(
+              Kathikon.Workers.UniqueMediaWorker,
+              args,
+              Keyword.merge([cron: "0 9 * * *", queue: :default], opts)
+            )
+
+          id
+        end
+
+      assert Scheduler.BuiltIn.fire_due_schedules(now) == 1
+      assert length(Storage.all()) == 1
+      assert_receive {:telemetry, [:scheduler, :fired], _, _}
+      refute_received {:telemetry, [:scheduler, :fired], _, _}
+
+      for id <- ids do
+        assert {:ok, %{last_fired_at: ^now}} = Kathikon.Cron.fetch(id)
+        :ok = Kathikon.Cron.cancel(id)
+      end
+    end
+  end
+
   describe "states" do
     test "a completed job blocks a duplicate inside the period by default" do
       args = %{"media_id" => 31}
@@ -270,8 +390,86 @@ defmodule Kathikon.UniquenessTest do
       :ok = Storage.delete(first.id)
       assert index_rows_for(first.id) == 0
     end
+
+    test "a pruner tick clears rows of old failed and dead jobs and keeps the jobs" do
+      args = %{"media_id" => 43}
+      unique = [period: 60]
+
+      gave_up =
+        for state <- [:failed, :dead, :dead] do
+          {:ok, job} = Kathikon.insert(Kathikon.Workers.SuccessWorker, args, unique: unique)
+          :ok = give_up!(job, state, 0)
+          job
+        end
+
+      # All three share one fingerprint; age them past the retention period.
+      for job <- gave_up, do: :ok = give_up!(job, job_state(job), @past_retention)
+
+      {:ok, live} =
+        Kathikon.insert(Kathikon.Workers.SuccessWorker, %{"media_id" => 44}, unique: unique)
+
+      {:ok, pruner} = Kathikon.Pruner.start_link(name: false, interval: 600_000)
+      send(pruner, :tick)
+      _ = :sys.get_state(pruner)
+      GenServer.stop(pruner)
+
+      for job <- gave_up do
+        assert index_rows_for(job.id) == 0
+        assert {:ok, _} = Kathikon.fetch(job.id)
+      end
+
+      assert index_rows_for(live.id) == 1
+    end
+
+    test "clear_unique_index keeps rows of recent failed and dead jobs" do
+      {:ok, job} =
+        Kathikon.insert(Kathikon.Workers.SuccessWorker, %{"media_id" => 45}, unique: [period: 60])
+
+      :ok = give_up!(job, :dead, 0)
+
+      cutoff = DateTime.add(DateTime.utc_now(), -3600, :second)
+      assert Storage.clear_unique_index(cutoff) == 0
+      assert index_rows_for(job.id) == 1
+    end
+
+    test "an insert drops the row of an old dead job instead of matching it" do
+      args = %{"media_id" => 46}
+      unique = [period: :infinity, states: [:dead]]
+
+      assert {:ok, first} = Kathikon.insert(Kathikon.Workers.SuccessWorker, args, unique: unique)
+      :ok = give_up!(first, :dead, @past_retention)
+
+      assert {:ok, second} = Kathikon.insert(Kathikon.Workers.SuccessWorker, args, unique: unique)
+      assert second.id != first.id
+      assert index_rows_for(first.id) == 0
+    end
+
+    test "a recent dead job still blocks when states includes :dead" do
+      args = %{"media_id" => 47}
+      unique = [period: :infinity, states: [:dead]]
+
+      assert {:ok, first} = Kathikon.insert(Kathikon.Workers.SuccessWorker, args, unique: unique)
+      :ok = give_up!(first, :dead, 0)
+
+      assert {:ok, second} = Kathikon.insert(Kathikon.Workers.SuccessWorker, args, unique: unique)
+      assert second.id == first.id
+    end
   end
 
+  # Moves a job to :failed or :dead with failed_at `seconds_ago` in the past.
+  defp give_up!(job, state, seconds_ago) do
+    {:ok, current} = Storage.fetch(job.id)
+    failed_at = DateTime.add(DateTime.utc_now(), -seconds_ago, :second)
+    {:ok, _} = Storage.update(%{current | state: state, failed_at: failed_at})
+    :ok
+  end
+
+  defp job_state(job) do
+    {:ok, %{state: state}} = Storage.fetch(job.id)
+    state
+  end
+
+  @tag :mnesia_only
   test "setup adds the job_id index to a unique table created without it" do
     {:atomic, :ok} = :mnesia.del_table_index(:kathikon_unique, :job_id)
 
@@ -404,22 +602,53 @@ defmodule Kathikon.UniquenessTest do
       assert a.id != b.id
     end
 
-    test "equal maps built in different insertion order share a fingerprint" do
-      criteria = fn job -> job.args end
-      big = for i <- 1..40, into: %{}, do: {"k#{i}", i}
-      reversed = big |> Map.to_list() |> Enum.reverse() |> Map.new()
+    # Locks the fingerprint bytes. If this fails, fingerprints changed: either
+    # the encoding in Kathikon.Unique changed, or this OTP release encodes terms
+    # differently. Both mean jobs inserted before the change no longer coalesce
+    # with jobs inserted after it. Do not update the value without a changelog
+    # entry. Verified identical on OTP 27.3, 28.3 and 29.0.
+    test "the fingerprint of a fixed job and criteria is stable" do
+      # Over 32 keys, so the map is a hash map whose key order is not sorted.
+      args = Map.new(1..40, fn i -> {"k#{i}", [i, %{"nested" => i * 2}, {:t, i}]} end)
+      job = Job.build(Kathikon.Workers.SuccessWorker, args, queue: :default)
+      unique = Unique.normalize!(period: 60)
+
+      assert {:ok, %{fingerprint: fingerprint}} = Unique.prepare(job, unique)
+      assert fingerprint == "3373c6a7cc0c82acfdc525f111ef94fd3032822a0878638903627126fcd11752"
+    end
+
+    test "a job completed by the dispatcher still blocks a duplicate" do
+      queue = :"unique_dispatch_#{System.unique_integer([:positive])}"
+      on_exit(fn -> TestSupport.stop_dispatcher(queue) end)
+      args = %{"media_id" => 801}
+      unique = [period: 60]
 
       assert {:ok, first} =
-               Kathikon.insert(Kathikon.Workers.SuccessWorker, big,
-                 unique: [period: 60, criteria: criteria]
-               )
+               Kathikon.insert(Kathikon.Workers.SuccessWorker, args, queue: queue, unique: unique)
 
-      assert {:ok, second} =
-               Kathikon.insert(Kathikon.Workers.SuccessWorker, reversed,
-                 unique: [period: 60, criteria: criteria]
-               )
+      assert {:ok, _} = TestSupport.await_state(first.id, :completed)
 
-      assert second.id == first.id
+      capture_log(fn ->
+        assert {:ok, %{state: :completed} = second} =
+                 Kathikon.insert(Kathikon.Workers.SuccessWorker, args,
+                   queue: queue,
+                   unique: unique
+                 )
+
+        assert second.id == first.id
+      end)
+    end
+
+    test "insert_many coalesces a later chunk into a job written by an earlier chunk" do
+      unique = [period: 60]
+      a = {Kathikon.Workers.SuccessWorker, %{"id" => 802}, [unique: unique]}
+      b = {Kathikon.Workers.SuccessWorker, %{"id" => 803}, [unique: unique]}
+
+      assert {:ok, %{inserted: 3, coalesced: 1, ids: [id_a, id_b, id_a]}} =
+               Kathikon.insert_many([a, b, a], chunk_size: 2)
+
+      assert id_a != id_b
+      assert length(Storage.all()) == 2
     end
 
     test "the function runs once per insert" do
@@ -692,7 +921,7 @@ defmodule Kathikon.UniquenessTest do
       end
     end
 
-    test "an empty or unknown states value raises" do
+    test "an empty list or a non-list states value raises" do
       assert_raise ArgumentError, ~r/unique :states must be/, fn ->
         Kathikon.insert(Kathikon.Workers.SuccessWorker, %{}, unique: [period: 60, states: []])
       end
@@ -700,6 +929,205 @@ defmodule Kathikon.UniquenessTest do
       assert_raise ArgumentError, ~r/unique :states must be/, fn ->
         Kathikon.insert(Kathikon.Workers.SuccessWorker, %{}, unique: [period: 60, states: :all])
       end
+    end
+
+    test "a states list with an unknown state raises" do
+      assert_raise ArgumentError, ~r/unique :states contains unknown states \[:complete\]/, fn ->
+        Kathikon.insert(Kathikon.Workers.SuccessWorker, %{},
+          unique: [period: 60, states: [:available, :complete]]
+        )
+      end
+    end
+
+    test "an unknown option key raises" do
+      assert_raise ArgumentError, ~r/unknown unique options \[:perod\]/, fn ->
+        Kathikon.insert(Kathikon.Workers.SuccessWorker, %{}, unique: [period: 60, perod: 5])
+      end
+    end
+
+    test "unique: true raises" do
+      assert_raise ArgumentError, ~r/unique must be a keyword list or false, got: true/, fn ->
+        Kathikon.insert(Kathikon.Workers.SuccessWorker, %{}, unique: true)
+      end
+    end
+
+    test "a missing period raises" do
+      assert_raise ArgumentError, ~r/unique :period is required/, fn ->
+        Kathikon.insert(Kathikon.Workers.SuccessWorker, %{}, unique: [criteria: & &1.args])
+      end
+    end
+
+    test "a worker declared with unique: true raises on insert" do
+      assert_raise ArgumentError, ~r/unique must be a keyword list or false, got: true/, fn ->
+        Kathikon.insert(Kathikon.Workers.UniqueTrueWorker, %{})
+      end
+
+      assert_raise ArgumentError, ~r/unique must be a keyword list or false, got: true/, fn ->
+        Kathikon.insert(Kathikon.Workers.UniqueTrueWorker, %{}, unique: [period: 5])
+      end
+    end
+
+    test "unique: nil uses the worker default" do
+      args = %{"media_id" => 501}
+
+      assert {:ok, first} = Kathikon.insert(Kathikon.Workers.UniqueMediaWorker, args, unique: nil)
+
+      assert {:ok, second} =
+               Kathikon.insert(Kathikon.Workers.UniqueMediaWorker, args, unique: nil)
+
+      assert second.id == first.id
+    end
+  end
+
+  describe "insert-level unique merges over the worker default" do
+    test "a partial override keeps the worker's criteria" do
+      # UniqueByWorker hashes only media_id; the override changes the period.
+      assert {:ok, first} =
+               Kathikon.insert(Kathikon.Workers.UniqueByWorker, %{"media_id" => 1, "n" => 1},
+                 unique: [period: 5]
+               )
+
+      assert {:ok, second} =
+               Kathikon.insert(Kathikon.Workers.UniqueByWorker, %{"media_id" => 1, "n" => 2},
+                 unique: [period: 5]
+               )
+
+      assert second.id == first.id
+    end
+
+    test "an explicit criteria replaces the worker's criteria" do
+      unique = [period: 5, criteria: &Unique.default_criteria/1]
+
+      assert {:ok, first} =
+               Kathikon.insert(Kathikon.Workers.UniqueByWorker, %{"media_id" => 1, "n" => 1},
+                 unique: unique
+               )
+
+      assert {:ok, second} =
+               Kathikon.insert(Kathikon.Workers.UniqueByWorker, %{"media_id" => 1, "n" => 2},
+                 unique: unique
+               )
+
+      assert second.id != first.id
+    end
+
+    test "a worker with unique: false accepts an insert-level list" do
+      args = %{"n" => 1}
+
+      assert {:ok, a} =
+               Kathikon.insert(Kathikon.Workers.UniqueDisabledWorker, args, unique: [period: 60])
+
+      assert {:ok, b} =
+               Kathikon.insert(Kathikon.Workers.UniqueDisabledWorker, args, unique: [period: 60])
+
+      assert b.id == a.id
+    end
+
+    test "a worker with unique: false still needs an insert-level period" do
+      assert_raise ArgumentError, ~r/unique :period is required/, fn ->
+        Kathikon.insert(Kathikon.Workers.UniqueDisabledWorker, %{},
+          unique: [states: [:available]]
+        )
+      end
+    end
+  end
+
+  describe "rerun/2 and retry_dead/2 with a unique worker" do
+    test "rerun of a completed job inserts a new job and records it in history" do
+      args = %{"media_id" => 601}
+      assert {:ok, original} = Kathikon.insert(Kathikon.Workers.UniqueMediaWorker, args)
+      :ok = set_state!(original, :completed)
+
+      assert {:ok, rerun} = Kathikon.rerun(original.id)
+      assert rerun.id != original.id
+      assert rerun.rerun_of == original.id
+      assert length(Storage.all()) == 2
+
+      {:ok, events} = Kathikon.history(original.id)
+      event = Enum.find(events, &(&1.event == :rerun_requested))
+      assert event.metadata.rerun_job_id == rerun.id
+    end
+
+    test "rerun carries over priority and max_attempts unless overridden" do
+      assert {:ok, original} =
+               Kathikon.insert(Kathikon.Workers.SuccessWorker, %{},
+                 priority: 7,
+                 max_attempts: 3
+               )
+
+      assert {:ok, %{priority: 7, max_attempts: 3}} = Kathikon.rerun(original.id)
+      assert {:ok, %{priority: 1, max_attempts: 3}} = Kathikon.rerun(original.id, priority: 1)
+    end
+
+    test "an explicit unique: that coalesces into the original returns {:error, :coalesced}" do
+      args = %{"media_id" => 602}
+      assert {:ok, original} = Kathikon.insert(Kathikon.Workers.UniqueMediaWorker, args)
+
+      assert {:error, :coalesced} = Kathikon.rerun(original.id, unique: nil)
+      assert length(Storage.all()) == 1
+
+      {:ok, events} = Kathikon.history(original.id)
+      refute Enum.any?(events, &(&1.event == :rerun_requested))
+    end
+
+    test "retry_dead of a dead job blocked by states: [:dead] inserts a new job" do
+      args = %{"media_id" => 603}
+      unique = [states: [:dead]]
+
+      assert {:ok, original} =
+               Kathikon.insert(Kathikon.Workers.UniqueMediaWorker, args, unique: unique)
+
+      :ok = set_state!(original, :dead)
+
+      assert {:ok, rerun} = Kathikon.retry_dead(original.id)
+      assert rerun.id != original.id
+      assert length(Storage.all()) == 2
+    end
+  end
+
+  describe "insert_many with invalid specs" do
+    test "invalid specs, unique options and schedule_at become per-index errors" do
+      specs = [
+        {Kathikon.Workers.SuccessWorker, %{"n" => 1}},
+        {Kathikon.Workers.SuccessWorker, %{"n" => 2}, [unique: true]},
+        :not_a_spec,
+        {Kathikon.Workers.SuccessWorker, %{"n" => 3}, [schedule_at: "tomorrow"]},
+        {Kathikon.Workers.SuccessWorker, %{"n" => 4}, [unique: [period: 60, typo: 1]]}
+      ]
+
+      assert {:ok, %{inserted: 1, errors: errors}} = Kathikon.insert_many(specs)
+
+      assert [
+               {1, {:invalid_unique, "unique must be a keyword list or false" <> _}},
+               {2, {:invalid_spec, :not_a_spec}},
+               {3, {:invalid_schedule_at, {:not_a_datetime, "tomorrow"}}},
+               {4, {:invalid_unique, "unknown unique options" <> _}}
+             ] = errors
+
+      assert length(Storage.all()) == 1
+    end
+
+    test "with chunk_size: 1 a later invalid spec does not lose earlier jobs" do
+      specs = [
+        {Kathikon.Workers.SuccessWorker, %{"n" => 1}},
+        {Kathikon.Workers.SuccessWorker, %{"n" => 2}, [unique: true]},
+        {Kathikon.Workers.SuccessWorker, %{"n" => 3}}
+      ]
+
+      assert {:ok, %{inserted: 2, errors: [{1, {:invalid_unique, _}}]}} =
+               Kathikon.insert_many(specs, chunk_size: 1)
+
+      assert length(Storage.all()) == 2
+    end
+
+    test "on_error: :abort returns the first invalid spec as the error" do
+      specs = [
+        {Kathikon.Workers.SuccessWorker, %{"n" => 1}, [unique: true]},
+        {Kathikon.Workers.SuccessWorker, %{"n" => 2}}
+      ]
+
+      assert {:error, {:invalid_unique, _}} = Kathikon.insert_many(specs, on_error: :abort)
+      assert Storage.all() == []
     end
   end
 
@@ -724,6 +1152,7 @@ defmodule Kathikon.UniquenessTest do
   end
 
   describe "regression coverage for uniqueness edge paths" do
+    @tag :mnesia_only
     test "a stale index row whose job is gone is dropped on the next insert" do
       args = %{"media_id" => 81}
       unique = [period: 60]
@@ -808,21 +1237,57 @@ defmodule Kathikon.UniquenessTest do
                )
     end
 
-    test "a backend without insert_unique/2 falls back to plain insert" do
+    @tag :mnesia_only
+    test "a backend without insert_unique/2 refuses a unique insert" do
       args = %{"media_id" => 90}
-      unique = [period: 60]
 
       Storage.with_backend(BackendWithoutUnique, fn ->
-        assert {:ok, first} =
-                 Kathikon.insert(Kathikon.Workers.SuccessWorker, args, unique: unique)
+        assert {:error, :unique_not_supported} =
+                 Kathikon.insert(Kathikon.Workers.SuccessWorker, args, unique: [period: 60])
 
-        assert {:ok, second} =
-                 Kathikon.insert(Kathikon.Workers.SuccessWorker, args, unique: unique)
+        assert {:ok, _} = Kathikon.insert(Kathikon.Workers.SuccessWorker, args)
+      end)
 
-        assert second.id != first.id
+      assert length(Storage.all()) == 1
+    end
+
+    @tag :mnesia_only
+    test "the insert_jobs fallback writes plain jobs when every unique entry is false" do
+      specs = for n <- 1..3, do: {Kathikon.Workers.SuccessWorker, %{"n" => n}}
+
+      Storage.with_backend(BackendWithoutUnique, fn ->
+        assert {:ok, %{inserted: 3, errors: []}} = Kathikon.insert_many(specs)
+      end)
+
+      assert length(Storage.all()) == 3
+    end
+
+    @tag :mnesia_only
+    test "the insert_jobs fallback returns per-index errors only for unique entries" do
+      specs = [
+        {Kathikon.Workers.SuccessWorker, %{"n" => 1}},
+        {Kathikon.Workers.SuccessWorker, %{"n" => 2}, [unique: [period: 60]]},
+        {Kathikon.Workers.SuccessWorker, %{"n" => 3}}
+      ]
+
+      Storage.with_backend(BackendWithoutUnique, fn ->
+        assert {:ok, %{inserted: 2, coalesced: 0, errors: [{1, :unique_not_supported}]}} =
+                 Kathikon.insert_many(specs)
       end)
 
       assert length(Storage.all()) == 2
+    end
+
+    @tag :mnesia_only
+    test "the insert_jobs fallback uses insert_unique/2 when the backend has it" do
+      spec = {Kathikon.Workers.SuccessWorker, %{"n" => 1}, [unique: [period: 60]]}
+
+      Storage.with_backend(BackendWithoutInsertJobs, fn ->
+        assert {:ok, %{inserted: 2, coalesced: 1, ids: [id, id]}} =
+                 Kathikon.insert_many([spec, spec])
+      end)
+
+      assert length(Storage.all()) == 1
     end
 
     test "schedule_once without at or in inserts an immediately available job" do
@@ -834,10 +1299,24 @@ defmodule Kathikon.UniquenessTest do
   end
 
   # Number of rows in the :kathikon_unique index that point at `job_id`.
+  # How many uniqueness entries the backend holds for a job: index rows on Mnesia,
+  # the fingerprint column of the job row (0 or 1) on Ecto.
   defp index_rows_for(job_id) do
+    if Storage.backend() == Kathikon.Storage.Ecto,
+      do: ecto_fingerprint_count(job_id),
+      else: mnesia_index_rows(job_id)
+  end
+
+  defp mnesia_index_rows(job_id) do
     {:atomic, rows} =
       :mnesia.transaction(fn -> :mnesia.index_read(:kathikon_unique, job_id, :job_id) end)
 
     length(rows)
+  end
+
+  defp ecto_fingerprint_count(job_id) do
+    sql = "SELECT count(unique_fingerprint) FROM kathikon_jobs WHERE id = $1"
+    %{rows: [[count]]} = EctoSupport.query!(sql, [job_id])
+    count
   end
 end

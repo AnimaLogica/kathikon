@@ -1,6 +1,8 @@
 defmodule Kathikon.Storage.MnesiaTest do
   use ExUnit.Case, async: false
 
+  @moduletag :mnesia_only
+
   import Mox
 
   alias Kathikon.{Job, Storage}

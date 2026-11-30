@@ -1,3 +1,16 @@
+defmodule Kathikon.PrunerFallbackStorage do
+  # A pruner `:storage` module without `prune/2`, as a custom backend might be.
+  @moduledoc false
+  def prunable_jobs(_cutoff), do: :persistent_term.get({__MODULE__, :jobs}, [])
+
+  def delete(id) do
+    send(:persistent_term.get({__MODULE__, :test}), {:deleted, id})
+    :ok
+  end
+
+  def clear_unique_index(_cutoff), do: 0
+end
+
 defmodule Kathikon.ApiTest do
   use ExUnit.Case, async: false
 
@@ -182,26 +195,91 @@ defmodule Kathikon.SchedulerPrunerTest do
 
     attach_handler([:kathikon, :job, :prune], self())
 
-    Mox.expect(@mock, :prunable_jobs, fn _ -> [job] end)
-    Mox.expect(@mock, :delete, fn id -> assert id == job.id end)
+    Mox.expect(@mock, :prune, fn _cutoff, 500 ->
+      {1, [%{id: job.id, queue: :default, state: :completed}]}
+    end)
 
     send(pruner, :tick)
 
-    assert_receive {:telemetry, [:kathikon, :job, :prune], %{}, %{job_id: id}}
+    assert_receive {:telemetry, [:kathikon, :job, :prune], %{},
+                    %{job_id: id, queue: :default, state: :completed}}
+
     assert id == job.id
   end
 
   test "pruner emits tick telemetry when jobs are pruned", %{pruner: pruner} do
-    job = Job.build(Kathikon.Workers.SuccessWorker, %{}, queue: :default)
-
     attach_handler([:kathikon, :pruner, :tick], self())
 
-    Mox.expect(@mock, :prunable_jobs, fn _ -> [job] end)
-    Mox.expect(@mock, :delete, fn _ -> :ok end)
+    Mox.expect(@mock, :prune, fn _, _ ->
+      {1, [%{id: "j1", queue: :default, state: :completed}]}
+    end)
 
     send(pruner, :tick)
 
-    assert_receive {:telemetry, [:kathikon, :pruner, :tick], %{pruned: 1}, %{}}
+    assert_receive {:telemetry, [:kathikon, :pruner, :tick], %{pruned: 1, unique_cleared: 0}, %{}}
+  end
+
+  test "pruner deletes batches until one comes back short", %{pruner: pruner} do
+    attach_handler([:kathikon, :pruner, :tick], self())
+    Application.put_env(:kathikon, :prune_batch_size, 2)
+    on_exit(fn -> Application.delete_env(:kathikon, :prune_batch_size) end)
+
+    batch = fn ids ->
+      {length(ids), Enum.map(ids, &%{id: &1, queue: :default, state: :completed})}
+    end
+
+    Mox.expect(@mock, :prune, fn _, 2 -> batch.(["a", "b"]) end)
+    Mox.expect(@mock, :prune, fn _, 2 -> batch.(["c", "d"]) end)
+    Mox.expect(@mock, :prune, fn _, 2 -> batch.(["e"]) end)
+
+    send(pruner, :tick)
+
+    assert_receive {:telemetry, [:kathikon, :pruner, :tick], %{pruned: 5}, %{}}
+  end
+
+  test "pruner falls back to prunable_jobs and delete for a storage without prune/2" do
+    job = Job.build(Kathikon.Workers.SuccessWorker, %{}, queue: :default)
+    :persistent_term.put({Kathikon.PrunerFallbackStorage, :jobs}, [job])
+    :persistent_term.put({Kathikon.PrunerFallbackStorage, :test}, self())
+
+    on_exit(fn ->
+      :persistent_term.erase({Kathikon.PrunerFallbackStorage, :jobs})
+      :persistent_term.erase({Kathikon.PrunerFallbackStorage, :test})
+    end)
+
+    {:ok, pruner} =
+      Pruner.start_link(interval: 60_000, storage: Kathikon.PrunerFallbackStorage, name: false)
+
+    attach_handler([:kathikon, :job, :prune], self())
+    send(pruner, :tick)
+
+    assert_receive {:deleted, id}
+    assert id == job.id
+    assert_receive {:telemetry, [:kathikon, :job, :prune], %{}, %{job_id: ^id}}
+    GenServer.stop(pruner)
+  end
+
+  test "pruner emits tick telemetry when only index rows are cleared", %{pruner: pruner} do
+    attach_handler([:kathikon, :pruner, :tick], self())
+
+    Mox.expect(@mock, :prune, fn _, _ -> {0, []} end)
+    Mox.expect(@mock, :clear_unique_index, fn %DateTime{} -> 3 end)
+
+    send(pruner, :tick)
+
+    assert_receive {:telemetry, [:kathikon, :pruner, :tick], %{pruned: 0, unique_cleared: 3}, %{}}
+  end
+
+  test "pruner skips tick telemetry when nothing is pruned or cleared", %{pruner: pruner} do
+    attach_handler([:kathikon, :pruner, :tick], self())
+
+    Mox.expect(@mock, :prune, fn _, _ -> {0, []} end)
+    Mox.expect(@mock, :clear_unique_index, fn _ -> 0 end)
+
+    send(pruner, :tick)
+    _ = :sys.get_state(pruner)
+
+    refute_received {:telemetry, [:kathikon, :pruner, :tick], _, _}
   end
 
   test "storage facade delegates lifecycle functions to the configured backend" do

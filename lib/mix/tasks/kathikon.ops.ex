@@ -2,24 +2,103 @@ defmodule Mix.Tasks.Kathikon.Ops do
   @shortdoc "Inspect and control Kathikon queues and jobs"
 
   @moduledoc """
-  Operations CLI for Kathikon (inspect queues/jobs and run management commands).
+  Inspects and controls Kathikon queues and jobs from the command line.
+
+  The task is a thin command-line front end for `Kathikon.Dashboard`. It calls
+  that module in the current VM, or on another node through
+  `Kathikon.Dashboard.RPC` when `--node` is given. It starts the application
+  (`app.start`) on the node it runs on before every command.
+
+      mix kathikon.ops COMMAND [ARGS] [OPTIONS]
+
+  ## Commands
+
+    * `summary` - one row per queue: available, executing, completed, retryable,
+      cancelled and failed counts, total, and whether the queue is paused.
+      See `Kathikon.Dashboard.queue_summary/1`.
+    * `jobs` - a page of jobs, newest first: id, state, queue, worker, attempts
+      and timestamp. Takes `--queue`, `--state`, `--tab`, `--limit` and `--offset`.
+      See `Kathikon.Dashboard.list_jobs/1`.
+    * `show JOB_ID` - prints one job and its history events. See
+      `Kathikon.Dashboard.fetch_job/1`.
+    * `pause` - pauses the queue named by `--queue`, or every queue with `--all`.
+    * `resume` - resumes the queue named by `--queue`, or every queue with `--all`.
+    * `cancel [JOB_ID]` - cancels one job, or without `JOB_ID` every cancellable job
+      (`:scheduled`, `:available`, `:retryable`, `:claimed`) that matches `--queue`.
+      See `Kathikon.Dashboard.cancel_job/2` and `Kathikon.Dashboard.cancel_jobs/1`.
+    * `retry [JOB_ID]` - retries one job, or without `JOB_ID` the jobs that match
+      the filters (default states `:retryable`, `:failed` and `:dead`).
+      See `Kathikon.Dashboard.retry_job/2` and `Kathikon.Dashboard.retry_jobs/1`.
+    * `rerun [JOB_ID]` - creates a linked rerun of one job, or without `JOB_ID` of
+      the jobs that match the filters (default states `:dead` and `:failed`).
+      See `Kathikon.Dashboard.rerun_job/2` and `Kathikon.Dashboard.rerun_jobs/1`.
+    * `purge` - deletes the jobs that match the filters (default states `:completed`,
+      `:cancelled` and `:discarded`). Takes no `JOB_ID`. See `Kathikon.Dashboard.purge_jobs/1`.
+    * `prune` - asks the pruner on the node to run now. See `Kathikon.Dashboard.prune_now/0`.
+
+  `cancel`, `retry`, `rerun` and `purge` without `JOB_ID` act on every job that
+  matches. With no filter they act on all jobs in their default states.
+
+  ## Options
+
+    * `--node`, `-n NODE` - run the command on this node (for example `kathikon@10.0.0.5`)
+      instead of the local VM. Without it the command runs locally.
+    * `--queue`, `-q NAME` - limit `jobs`, `cancel`, `retry`, `rerun` and `purge` to this queue.
+      For `pause` and `resume` it names the queue to change.
+    * `--state`, `-s STATES` - one state or a comma-separated list, for example
+      `completed` or `failed,dead`. Applies to `jobs`, `retry`, `rerun` and `purge`.
+      Wins over `--tab`. `cancel` ignores it, since it always uses the cancellable states.
+      An empty value matches every state in `retry`, `rerun` and `purge`.
+    * `--tab NAME` - a dashboard tab: `available`, `executing`, `retryable`, `completed`,
+      `cancelled`, `dead` or `discarded` (see `Kathikon.Dashboard.states_for_tab/1`).
+      For `jobs`, an unknown tab raises. For `retry`, `rerun` and `purge`, an unknown
+      tab matches every state, so check the name.
+    * `--limit N` - page size for `jobs`. Non-negative integer. Default `50`.
+    * `--offset N` - jobs to skip in `jobs`. Non-negative integer. Default `0`.
+    * `--all` - with `pause` or `resume`, apply to every known queue.
+
+  Queue, state and tab names are converted to atoms. Options the task does not
+  know, and values that do not parse (for example `--limit abc`), are ignored.
+
+  ## Output and errors
+
+  Commands print plain text to standard output. `summary` and `jobs` print a table.
+  `show` prints the job and one line per history event. A single-job command
+  prints `ok JOB_ID state=STATE`. A bulk command prints `succeeded: N` and an
+  `errors:` list with one `JOB_ID: reason` line per failure. `purge` prints
+  `Purged N job(s)`. `pause`, `resume` and `prune` print `ok`.
+
+  A task error raises `Mix.Error` (the exit status is 1): an unknown command, a
+  missing `JOB_ID` for `show`, `pause` or `resume` without `--queue` or `--all`,
+  a negative `--limit` or `--offset`, an unknown tab for `jobs`, and a failed single-job
+  command. With `--node`, any `{:error, reason}` from the remote call raises, including
+  errors the dashboard function itself returned, such as `:not_found`.
+  Locally, `summary`, `jobs` and `show` print nothing when the dashboard returns
+  an error, and `run/1` returns the error tuple.
+
+  Running `mix kathikon.ops` with no command prints the usage and the command list to
+  standard error.
+
+  ## Remote use
+
+  The local node must be named, and both nodes must use the same cookie:
+
+      elixir --name ops@127.0.0.1 --cookie SECRET -S mix kathikon.ops --node kathikon@127.0.0.1 summary
+
+  ## Examples
 
       mix kathikon.ops summary
       mix kathikon.ops jobs --queue default --state completed --limit 20
+      mix kathikon.ops jobs --tab dead
       mix kathikon.ops show JOB_ID
       mix kathikon.ops pause --all
       mix kathikon.ops resume --queue emails
       mix kathikon.ops cancel JOB_ID
-      mix kathikon.ops retry JOB_ID
+      mix kathikon.ops retry --queue emails
       mix kathikon.ops rerun JOB_ID
       mix kathikon.ops purge --queue default --state completed
+      mix kathikon.ops prune
       mix kathikon.ops --node kathikon@host summary
-
-  Remote use requires a **named local node** and matching cookie on both sides:
-
-      elixir --name ops@127.0.0.1 --cookie SECRET -S mix kathikon.ops --node kathikon@127.0.0.1 summary
-
-  Uses `Kathikon.Dashboard` locally or `Kathikon.Dashboard.RPC` on a remote node.
   """
 
   use Mix.Task
@@ -27,6 +106,59 @@ defmodule Mix.Tasks.Kathikon.Ops do
   alias Kathikon.Dashboard
   alias Kathikon.Dashboard.RPC
 
+  @doc """
+  Runs one `mix kathikon.ops` command.
+
+  Parses `args` as the command line (see the module documentation for the
+  commands and options), starts the application, runs the command and prints
+  its output to standard output.
+
+  ## Arguments
+
+    * `args` - the command line as a list of strings, for example
+      `["jobs", "--queue", "default", "--limit", "10"]`. An empty list prints
+      the usage to standard error.
+
+  ## Returns
+
+  The value of the last step of the command. It is `:ok` for most commands, a
+  list of `:ok` for `summary`, and an `{:error, reason}` tuple when a local
+  `summary`, `jobs` or `show` receives an error from `Kathikon.Dashboard`.
+  Callers should not depend on it.
+
+  ## Raises
+
+  `Mix.Error` for the conditions listed under "Output and errors" in the module
+  documentation.
+
+  ## Examples
+
+  The calls below capture the output with `ExUnit.CaptureIO`:
+
+      iex> {:ok, job} = Kathikon.insert(MyApp.EmailWorker, %{"to" => "a@example.com"})
+      iex> output = ExUnit.CaptureIO.capture_io(fn -> Mix.Tasks.Kathikon.Ops.run(["summary"]) end)
+      iex> output =~ "Queue" and output =~ "default"
+      true
+      iex> output = ExUnit.CaptureIO.capture_io(fn -> Mix.Tasks.Kathikon.Ops.run(["jobs", "--queue", "default"]) end)
+      iex> output =~ "out of 1" and output =~ job.id
+      true
+      iex> ExUnit.CaptureIO.capture_io(fn -> Mix.Tasks.Kathikon.Ops.run(["cancel", job.id]) end)
+      "ok " <> job.id <> " state=cancelled\\n"
+      iex> ExUnit.CaptureIO.capture_io(fn -> Mix.Tasks.Kathikon.Ops.run(["pause", "--queue", "default"]) end)
+      "ok\\n"
+      iex> ExUnit.CaptureIO.capture_io(fn -> Mix.Tasks.Kathikon.Ops.run(["purge", "--state", "cancelled"]) end)
+      "Purged 1 job(s)\\n"
+
+      iex> Mix.Tasks.Kathikon.Ops.run(["pause"])
+      ** (Mix.Error) pass --queue NAME or --all
+
+      iex> Mix.Tasks.Kathikon.Ops.run(["frobnicate"])
+      ** (Mix.Error) unknown command "frobnicate"
+
+      iex> ExUnit.CaptureIO.capture_io(:stderr, fn -> Mix.Tasks.Kathikon.Ops.run([]) end) =~ "usage: mix kathikon.ops"
+      true
+  """
+  @spec run([String.t()]) :: term()
   @impl Mix.Task
   def run(args) do
     Mix.Task.run("app.start")

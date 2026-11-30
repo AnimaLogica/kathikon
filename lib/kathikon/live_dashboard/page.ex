@@ -2,22 +2,89 @@
 if Code.ensure_loaded?(Phoenix.LiveDashboard.PageBuilder) do
   defmodule Kathikon.LiveDashboard.Page do
     @moduledoc """
-    LiveDashboard page for Kathikon queue health and job control.
+    A Phoenix LiveDashboard page that shows Kathikon queue health and controls jobs.
 
-    The queue table reads `Kathikon.Dashboard.queue_summary/0`. Pause, kill,
-    and retry call `Kathikon.Dashboard` — they do not add a second control path.
+    The page adds a **Kathikon** tab to LiveDashboard. It reads and changes state
+    only through `Kathikon.Dashboard`, so it has no control path of its own and runs
+    in whichever VM serves the LiveDashboard. Use it when the Phoenix app and
+    Kathikon run on the same node. For another node, use `mix kathikon.ops --node`
+    or `Kathikon.Dashboard.RPC`.
 
-    Destructive buttons follow LiveDashboard's `:allow_destructive_actions`
-    flag. Enable them in the router:
+    ## Availability
+
+    The module is defined only when `Phoenix.LiveDashboard.PageBuilder` is loaded
+    while Kathikon compiles. `phoenix_live_dashboard` is an optional dependency of
+    Kathikon: the host application must list it, and it must be compiled before
+    Kathikon. If you add it to an app that already compiled Kathikon, run
+    `mix deps.compile kathikon --force`. Without the dependency the rest of
+    Kathikon is unchanged and `Kathikon.LiveDashboard.Page` does not exist.
+
+    ## Setup
+
+    Register the page in the router next to the `live_dashboard/2` call:
 
         live_dashboard "/dashboard",
+          metrics: MyAppWeb.Telemetry,
           additional_pages: [kathikon: Kathikon.LiveDashboard.Page],
           allow_destructive_actions: true
 
-    Try without a host Phoenix app: `iex examples/live_dashboard_ops.exs` or
-    `livebooks/live_dashboard.livemd`.
+    Open `/dashboard/kathikon`. Put the route behind the same authentication as the
+    rest of `/dashboard`.
 
-    Host setup: [LiveDashboard in a Phoenix app](live-dashboard.html).
+    ## Options
+
+    The page takes no options of its own. It follows one LiveDashboard option:
+
+      * `:allow_destructive_actions` - boolean, default `false` (LiveDashboard's
+        default). When `false`, the controls that change state are disabled:
+        **Pause all** or **Resume all**, **Kill all**, the per-queue **Pause** or
+        **Resume** buttons and the per-job **Retry** buttons. Browsing, filtering and
+        the job detail view work either way.
+
+    The key under `:additional_pages` (`:kathikon` above) sets the URL path segment.
+    The menu label is always "Kathikon".
+
+    ## What the page shows
+
+      * **Pause all** or **Resume all**. The label is "Resume all" when every queue
+        is paused. The button calls `Kathikon.Dashboard.pause_all/0` or
+        `Kathikon.Dashboard.resume_all/0`.
+      * **Kill all**. Calls `Kathikon.Dashboard.cancel_jobs/0`: it cancels every job
+        in the `:scheduled`, `:available` or `:claimed` state. Jobs in `:running` are
+        left alone, and `:retryable` jobs are rejected by the state machine.
+      * **Job queue summary**. One row per queue from
+        `Kathikon.Dashboard.queue_summary/1`, with counts by tab and a **Pause** or
+        **Resume** button that toggles that queue.
+      * **Filters**. The tabs `available`, `executing`, `retryable` and `completed`.
+        Clicking the active tab clears it. The text box keeps the jobs of the current
+        page whose id, state, queue or worker name contains the text (case
+        insensitive). It does not search other pages.
+      * **Jobs**. Up to 50 jobs per page, newest first, with id (last six characters),
+        state, queue, worker, attempts and timestamp. **Previous** and **Next**
+        appear when more than 50 jobs match the tab. **Retry** calls
+        `Kathikon.Dashboard.retry_job/2`. It is enabled for states where
+        `Kathikon.Dashboard.actions_for_state/1` lists `:retry`.
+      * **Job detail**. Clicking a row opens a window with every job field, the
+        history events and a text box to copy. **Close** or the Escape key closes it.
+
+    LiveDashboard refreshes the page on its refresh interval, which reloads the queue
+    table, the jobs and the open detail view.
+
+    ## Examples
+
+    The page renders through `dashboard/1`, which can also be used on its own:
+
+        iex> import Phoenix.LiveViewTest
+        iex> html =
+        ...>   render_component(&Kathikon.LiveDashboard.Page.dashboard/1, %{
+        ...>     queues: [],
+        ...>     jobs: []
+        ...>   })
+        iex> html =~ "Job queue summary" and html =~ "No jobs."
+        true
+
+    See `docs/guides/live-dashboard.md` for a step-by-step setup and
+    `examples/live_dashboard_ops.exs` for a demo that needs no Phoenix app.
     """
 
     use Phoenix.LiveDashboard.PageBuilder
@@ -152,18 +219,101 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard.PageBuilder) do
       """
     end
 
-    attr(:queues, :list, required: true)
-    attr(:jobs, :list, required: true)
-    attr(:filter, :any, default: nil)
-    attr(:query, :string, default: "")
-    attr(:all_paused, :boolean, default: false)
-    attr(:destructive, :boolean, default: true)
-    attr(:show_publisher, :boolean, default: false)
-    attr(:publisher_on, :boolean, default: false)
-    attr(:job_total, :integer, default: 0)
-    attr(:job_offset, :integer, default: 0)
-    attr(:job_limit, :integer, default: 50)
-    attr(:job_detail, :any, default: nil)
+    @doc """
+    Renders the Kathikon dashboard: controls, queue table, filters, jobs and detail view.
+
+    This is a function component. `render/1` builds its attributes from the page
+    state. It has no state of its own, so the buttons only send events
+    (`toggle_pause_all`, `kill_all`, `toggle_queue`, `filter`, `search`, `job_page`,
+    `retry`, `show_job`, `close_job`) to the LiveView that renders it. The page module
+    handles them, except `toggle_publisher`.
+
+    A queue row is a map with `:queue`, `:paused`, `:available`, `:executing`,
+    `:retryable`, `:completed`, `:cancelled`, `:failed`, `:discarded` and `:total`.
+    A job row is a map with `:id`, `:state`, `:queue`, `:worker`, `:attempts_label`
+    and `:timestamp`. See `Kathikon.Dashboard.queue_summary/1` and
+    `Kathikon.Dashboard.list_jobs/1` for the sources.
+
+    The job detail is `nil` or the map returned by `job_detail/1`.
+
+    ## Examples
+
+        iex> queues = [
+        ...>   %{queue: :default, paused: false, available: 1, executing: 0, retryable: 0,
+        ...>     completed: 0, cancelled: 0, failed: 0, discarded: 0, total: 1}
+        ...> ]
+        iex> jobs = [
+        ...>   %{id: "0123456789abcdef", state: :available, queue: :default,
+        ...>     worker: MyApp.EmailWorker, attempts_label: "0/3", timestamp: nil}
+        ...> ]
+        iex> import Phoenix.LiveViewTest
+        iex> html =
+        ...>   render_component(&Kathikon.LiveDashboard.Page.dashboard/1, %{
+        ...>     queues: queues,
+        ...>     jobs: jobs,
+        ...>     job_total: 1
+        ...>   })
+        iex> html =~ "Pause all" and html =~ "abcdef" and html =~ "EmailWorker"
+        true
+        iex> disabled =
+        ...>   render_component(&Kathikon.LiveDashboard.Page.dashboard/1, %{
+        ...>     queues: queues,
+        ...>     jobs: jobs,
+        ...>     destructive: false
+        ...>   })
+        iex> disabled =~ "disabled"
+        true
+    """
+    @spec dashboard(map()) :: Phoenix.LiveView.Rendered.t()
+    attr(:queues, :list, required: true, doc: "Queue rows for the summary table.")
+
+    attr(:jobs, :list,
+      required: true,
+      doc: "Job rows for the jobs table, already filtered and paged."
+    )
+
+    attr(:filter, :any,
+      default: nil,
+      doc: "The active tab: `nil`, `:available`, `:executing`, `:retryable` or `:completed`."
+    )
+
+    attr(:query, :string, default: "", doc: "The text in the search box.")
+
+    attr(:all_paused, :boolean,
+      default: false,
+      doc: "When `true`, the first button reads \"Resume all\" instead of \"Pause all\"."
+    )
+
+    attr(:destructive, :boolean,
+      default: true,
+      doc:
+        "When `false`, the pause, kill and retry buttons are disabled. `render/1` sets it from `:allow_destructive_actions`."
+    )
+
+    attr(:show_publisher, :boolean,
+      default: false,
+      doc:
+        "When `true`, shows a publisher button that sends `toggle_publisher`. The page module does not handle that event."
+    )
+
+    attr(:publisher_on, :boolean,
+      default: false,
+      doc:
+        "With `:show_publisher`, labels the button \"Stop publisher\" instead of \"Start publisher\"."
+    )
+
+    attr(:job_total, :integer,
+      default: 0,
+      doc: "Number of jobs that match the tab, across all pages."
+    )
+
+    attr(:job_offset, :integer, default: 0, doc: "Number of jobs skipped before this page.")
+    attr(:job_limit, :integer, default: 50, doc: "Page size.")
+
+    attr(:job_detail, :any,
+      default: nil,
+      doc: "`nil` or the map from `job_detail/1`. A map opens the detail window."
+    )
 
     def dashboard(assigns) do
       assigns = assign(assigns, :filters, @filters)
@@ -388,7 +538,116 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard.PageBuilder) do
       """
     end
 
-    @doc false
+    @typedoc """
+    A row of the queue table.
+
+    It has the fields of `t:Kathikon.Dashboard.queue_row/0` that the page shows,
+    flattened:
+
+      * `:queue`: the queue name.
+      * `:paused`: `true` when the queue is paused.
+      * `:ui_counts`: the counts by tab, as in `t:Kathikon.Dashboard.ui_counts/0`.
+      * `:available`, `:executing`, `:retryable`, `:completed`, `:cancelled`,
+        `:failed`, `:discarded`: the same counts, one key each.
+      * `:total`: all jobs in the queue.
+
+    Example:
+
+        %{
+          queue: :default,
+          paused: false,
+          ui_counts: %{available: 2, executing: 0, completed: 10, retryable: 0,
+                       cancelled: 0, failed: 0, discarded: 0},
+          available: 2,
+          executing: 0,
+          retryable: 0,
+          completed: 10,
+          cancelled: 0,
+          failed: 0,
+          discarded: 0,
+          total: 12
+        }
+    """
+    @type queue_table_row :: %{
+            queue: atom(),
+            paused: boolean(),
+            ui_counts: Dashboard.ui_counts(),
+            available: non_neg_integer(),
+            executing: non_neg_integer(),
+            retryable: non_neg_integer(),
+            completed: non_neg_integer(),
+            cancelled: non_neg_integer(),
+            failed: non_neg_integer(),
+            discarded: non_neg_integer(),
+            total: non_neg_integer()
+          }
+
+    @typedoc """
+    A page of jobs for the jobs table, returned by `visible_jobs/3`.
+
+      * `:jobs`: the rows, as in `t:Kathikon.Dashboard.job_row/0`.
+      * `:total`: number of jobs that match the tab, before the text filter.
+      * `:offset`: the offset used.
+      * `:limit`: the page size, `50`.
+
+    Example: `%{jobs: [], total: 0, offset: 0, limit: 50}`.
+    """
+    @type job_page :: %{
+            jobs: [Dashboard.job_row()],
+            total: non_neg_integer(),
+            offset: non_neg_integer(),
+            limit: pos_integer()
+          }
+
+    @typedoc """
+    The job detail shown in the detail window, returned by `job_detail/1`.
+
+      * `:job`: the job as a map, see `t:Kathikon.Dashboard.job_map/0`.
+      * `:history`: the job's history events.
+      * `:text`: the job and history formatted for copying.
+
+    Example: `%{job: %{attempt: 0, id: "5b0c7f1e8a2d4c36b9e1f07a3d5c8e24"}, history: [], text: "..."}`
+    (job map shortened).
+    """
+    @type job_detail :: %{job: Dashboard.job_map(), history: [map()], text: String.t()}
+
+    @doc """
+    Returns the queue table rows, sorted and limited, with a short cache.
+
+    The rows come from `Kathikon.Dashboard.queue_summary/1`. LiveDashboard table
+    components can use this as a row fetcher. The page itself reads fresh rows on
+    every load and does not call it.
+
+    ## Arguments
+
+      * `params` - a map with the optional keys `:sort_by` (a key of
+        `t:queue_table_row/0`, default `:queue`), `:sort_dir` (`:asc` or `:desc`, or the
+        strings `"asc"` and `"desc"`, default `:asc`) and `:limit` (a positive integer,
+        default: all rows). The keys may be atoms or strings. Any other value for
+        `params` is treated as an empty map.
+      * `node` - ignored. LiveDashboard passes the selected node.
+      * `state` - `nil`, or the state returned by an earlier call. Rows younger than
+        2 seconds are reused instead of read again.
+
+    ## Returns
+
+    `{rows, total, state}`: the sorted and limited `t:queue_table_row/0` list, the
+    number of rows before `:limit` was applied, and the state to pass to the next
+    call. If the queue summary cannot be read, `rows` is empty and `total` is `0`.
+
+    ## Examples
+
+        iex> alias Kathikon.LiveDashboard.Page
+        iex> {rows, total, {cached, _fetched_at}} =
+        ...>   Page.fetch_queues(%{sort_by: :queue, sort_dir: :desc, limit: 2}, node(), nil)
+        iex> {Enum.map(rows, & &1.queue), total, length(cached)}
+        {[:priority, :integration], 3, 3}
+        iex> {all_rows, 3, _state} = Page.fetch_queues(%{}, node(), {cached, System.monotonic_time(:millisecond)})
+        iex> Enum.map(all_rows, & &1.queue)
+        [:default, :integration, :priority]
+    """
+    @spec fetch_queues(term(), node(), nil | {[queue_table_row()], integer()}) ::
+            {[queue_table_row()], non_neg_integer(), {[queue_table_row()], integer()}}
     def fetch_queues(params, _node, state) do
       {rows, state} = cached_rows(state)
       sorted = sort_rows(rows, params)
@@ -396,25 +655,133 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard.PageBuilder) do
       {Enum.take(sorted, row_limit(params, length(sorted))), length(sorted), state}
     end
 
-    @doc false
+    @doc """
+    Shortens a job id to its last six characters, for the jobs table.
+
+    ## Arguments
+
+      * `id` - the job id. A string, or any value that implements `String.Chars`
+        (it is converted with `to_string/1`).
+
+    ## Returns
+
+    The last six characters of the id, or the whole id when it is shorter.
+
+    ## Examples
+
+        iex> Kathikon.LiveDashboard.Page.short_id("5b0c7f1e8a2d4c36b9e1f07a3d5c8e24")
+        "5c8e24"
+        iex> Kathikon.LiveDashboard.Page.short_id("abc")
+        "abc"
+        iex> Kathikon.LiveDashboard.Page.short_id(123_456_789)
+        "456789"
+    """
+    @spec short_id(String.t() | String.Chars.t()) :: String.t()
     def short_id(id) when is_binary(id), do: String.slice(id, -6, 6)
     def short_id(id), do: id |> to_string() |> short_id()
 
-    @doc false
+    @doc """
+    Returns the display name of a worker: the last segment of the module name.
+
+    ## Arguments
+
+      * `worker` - the worker module, or any other term.
+
+    ## Returns
+
+    The last segment of the module name as a string. Any term that is not an atom
+    gives `inspect/1` of the term.
+
+    ## Raises
+
+    `ArgumentError` when `worker` is an atom that is not an Elixir module name, for
+    example `:my_worker`.
+
+    ## Examples
+
+        iex> Kathikon.LiveDashboard.Page.worker_label(MyApp.EmailWorker)
+        "EmailWorker"
+        iex> Kathikon.LiveDashboard.Page.worker_label("not-a-module")
+        "\\"not-a-module\\""
+    """
+    @spec worker_label(term()) :: String.t()
     def worker_label(worker) when is_atom(worker) do
       worker |> Module.split() |> List.last()
     end
 
     def worker_label(worker), do: inspect(worker)
 
-    @doc false
+    @doc """
+    Formats a timestamp for the jobs table as `YYYY-MM-DD HH:MM:SS`.
+
+    The time is shown as stored, in UTC, with no time zone conversion.
+
+    ## Arguments
+
+      * `datetime` - a `t:DateTime.t/0`, or any other value for a missing timestamp.
+
+    ## Returns
+
+    The formatted string. Any value that is not a `DateTime`, such as `nil`, gives
+    a dash character (U+2014).
+
+    ## Examples
+
+        iex> Kathikon.LiveDashboard.Page.format_timestamp(~U[2026-06-23 19:20:00.123456Z])
+        "2026-06-23 19:20:00"
+        iex> Kathikon.LiveDashboard.Page.format_timestamp(nil) == "\\u2014"
+        true
+    """
+    @spec format_timestamp(term()) :: String.t()
     def format_timestamp(%DateTime{} = datetime) do
       Calendar.strftime(datetime, "%Y-%m-%d %H:%M:%S")
     end
 
     def format_timestamp(_), do: "—"
 
-    @doc false
+    @doc """
+    Returns one page of jobs for the jobs table.
+
+    The page holds at most 50 jobs, newest first. `filter` selects the jobs through
+    `Kathikon.Dashboard.list_jobs/1`. `query` then removes rows from that page: it
+    does not search other pages, and `:total` counts the jobs before it was applied.
+
+    ## Arguments
+
+      * `filter` - `nil` for all jobs, or a tab from `Kathikon.Dashboard.state_tabs/0`
+        (the page offers `:available`, `:executing`, `:retryable` and `:completed`).
+      * `query` - a string. Keeps rows whose id, state, queue or worker name contains
+        it, ignoring case. `""` keeps all rows.
+      * `offset` - number of jobs to skip. A non-negative integer, or a string that
+        holds one. Anything else counts as `0`. Default `0`.
+
+    ## Returns
+
+    A `t:job_page/0`. When the jobs cannot be read, it has no jobs, `total: 0` and
+    `limit: 50`.
+
+    ## Raises
+
+    `FunctionClauseError` when `query` is not a string.
+
+    ## Examples
+
+        iex> {:ok, job} = Kathikon.insert(MyApp.EmailWorker, %{})
+        iex> {:ok, _other} = Kathikon.insert(MyApp.ReportWorker, %{})
+        iex> page = Kathikon.LiveDashboard.Page.visible_jobs(nil, "")
+        iex> {length(page.jobs), page.total, page.offset, page.limit}
+        {2, 2, 0, 50}
+        iex> %{jobs: [match], total: 2} = Kathikon.LiveDashboard.Page.visible_jobs(:available, "EMAIL")
+        iex> match.id == job.id
+        true
+        iex> Kathikon.LiveDashboard.Page.visible_jobs(:completed, "").total
+        0
+        iex> Kathikon.LiveDashboard.Page.visible_jobs(nil, "", "1").offset
+        1
+        iex> Kathikon.LiveDashboard.Page.visible_jobs(nil, "", -1).offset
+        0
+    """
+    @spec visible_jobs(atom() | nil, String.t(), non_neg_integer() | String.t()) :: job_page()
     def visible_jobs(filter, query, offset \\ 0) when is_binary(query) do
       offset = parse_offset(offset)
 
@@ -464,7 +831,28 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard.PageBuilder) do
 
     defp parse_offset(_), do: 0
 
-    @doc false
+    @doc """
+    Loads the data for the job detail window.
+
+    ## Arguments
+
+      * `id` - the job id (`t:String.t/0`).
+
+    ## Returns
+
+    A `t:job_detail/0`, or `nil` when the job cannot be fetched (it does not exist,
+    or storage failed).
+
+    ## Examples
+
+        iex> {:ok, job} = Kathikon.insert(MyApp.EmailWorker, %{"to" => "a@example.com"})
+        iex> detail = Kathikon.LiveDashboard.Page.job_detail(job.id)
+        iex> {detail.job.id == job.id, detail.text =~ "a@example.com"}
+        {true, true}
+        iex> Kathikon.LiveDashboard.Page.job_detail("missing")
+        nil
+    """
+    @spec job_detail(String.t()) :: job_detail() | nil
     def job_detail(id) when is_binary(id) do
       case Dashboard.fetch_job(id) do
         {:ok, %{job: job, history: history}} ->
@@ -479,7 +867,32 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard.PageBuilder) do
       end
     end
 
-    @doc false
+    @doc """
+    Lists the fields of a job map as `{key, text}` pairs for the detail window.
+
+    The known job fields come first, in a fixed order. Keys that are not known
+    fields follow. A field the map lacks is listed with the text `"nil"`. Values are
+    formatted with `format_detail_value/1`.
+
+    ## Arguments
+
+      * `job` - a job map, as in `t:Kathikon.Dashboard.job_map/0`.
+
+    ## Returns
+
+    A list of `{atom(), String.t()}`.
+
+    ## Examples
+
+        iex> {:ok, job} = Kathikon.insert(MyApp.EmailWorker, %{})
+        iex> %{job: job_map} = Kathikon.LiveDashboard.Page.job_detail(job.id)
+        iex> fields = Kathikon.LiveDashboard.Page.detail_fields(job_map)
+        iex> {hd(fields), List.keyfind(fields, :state, 0), List.keyfind(fields, :queue, 0)}
+        {{:id, job.id}, {:state, "available"}, {:queue, "default"}}
+        iex> Kathikon.LiveDashboard.Page.detail_fields(%{extra: 1}) |> List.last()
+        {:extra, "1"}
+    """
+    @spec detail_fields(map()) :: [{atom(), String.t()}]
     def detail_fields(job) when is_map(job) do
       keys = @job_fields ++ (Map.keys(job) -- @job_fields)
 
@@ -488,7 +901,37 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard.PageBuilder) do
       end)
     end
 
-    @doc false
+    @doc """
+    Formats one job field value as text for the detail window.
+
+    ## Arguments
+
+      * `value` - any term.
+
+    ## Returns
+
+    A string. `nil` gives `"nil"`. A `t:DateTime.t/0` gives ISO 8601. A string is
+    returned unchanged. An atom gives its name, and an integer its digits. Any other
+    term (maps, lists, floats, tuples) is formatted with `inspect/2` using
+    `pretty: true` and no size limit.
+
+    ## Examples
+
+        iex> alias Kathikon.LiveDashboard.Page
+        iex> Page.format_detail_value(nil)
+        "nil"
+        iex> Page.format_detail_value(~U[2026-06-23 19:20:00Z])
+        "2026-06-23T19:20:00Z"
+        iex> Page.format_detail_value("text")
+        "text"
+        iex> Page.format_detail_value(:available)
+        "available"
+        iex> Page.format_detail_value(3)
+        "3"
+        iex> Page.format_detail_value(%{"to" => "a@example.com"})
+        "%{\\"to\\" => \\"a@example.com\\"}"
+    """
+    @spec format_detail_value(term()) :: String.t()
     def format_detail_value(nil), do: "nil"
     def format_detail_value(%DateTime{} = datetime), do: DateTime.to_iso8601(datetime)
     def format_detail_value(value) when is_binary(value), do: value
@@ -514,7 +957,35 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard.PageBuilder) do
       end
     end
 
-    @doc false
+    @doc """
+    Pauses a queue that is running, or resumes a queue that is paused.
+
+    This is what the per-queue button does.
+
+    ## Arguments
+
+      * `queue` - the queue name, as an atom or a string. A string must name an atom
+        that already exists. Anything else, including an unknown name, is ignored.
+
+    ## Returns
+
+    `:ok`.
+
+    ## Examples
+
+        iex> :ok = Kathikon.resume_queue(:integration)
+        iex> Kathikon.LiveDashboard.Page.toggle_queue(:integration)
+        :ok
+        iex> Kathikon.Dashboard.queue_status(:integration).paused
+        true
+        iex> Kathikon.LiveDashboard.Page.toggle_queue("integration")
+        :ok
+        iex> Kathikon.Dashboard.queue_status(:integration).paused
+        false
+        iex> Kathikon.LiveDashboard.Page.toggle_queue("no_such_queue_name_xyz")
+        :ok
+    """
+    @spec toggle_queue(term()) :: :ok
     def toggle_queue(queue) do
       case queue_atom(queue) do
         nil ->

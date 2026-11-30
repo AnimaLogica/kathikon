@@ -115,14 +115,13 @@ defmodule Kathikon.DashboardTest do
   end
 
   test "discard_job rejects running jobs" do
-    {:ok, job} = Kathikon.insert(Kathikon.Workers.SuccessWorker, %{}, queue: :default)
-
+    # Stored directly as :running so the :default dispatcher never claims it.
     running =
-      job
+      Job.build(Kathikon.Workers.SuccessWorker, %{}, queue: :default)
       |> Map.put(:state, :running)
       |> Map.put(:started_at, DateTime.utc_now())
 
-    {:ok, _} = Storage.update(running)
+    {:ok, job} = Storage.insert(running)
 
     assert {:error, {:invalid_state, :running}} = Dashboard.discard_job(job.id)
     assert {:ok, still_running} = Kathikon.fetch(job.id)
@@ -130,14 +129,13 @@ defmodule Kathikon.DashboardTest do
   end
 
   test "discard_jobs skips running jobs" do
-    {:ok, job} = Kathikon.insert(Kathikon.Workers.SuccessWorker, %{}, queue: :default)
-
+    # Stored directly as :running so the :default dispatcher never claims it.
     running =
-      job
+      Job.build(Kathikon.Workers.SuccessWorker, %{}, queue: :default)
       |> Map.put(:state, :running)
       |> Map.put(:started_at, DateTime.utc_now())
 
-    {:ok, _} = Storage.update(running)
+    {:ok, job} = Storage.insert(running)
 
     failed =
       Job.build(Kathikon.Workers.FailWorker, %{}, queue: :default, max_attempts: 3)
@@ -179,7 +177,9 @@ defmodule Kathikon.DashboardTest do
 
     {:ok, inserted} = Storage.insert(dead)
 
-    assert {:error, {:invalid_state, :dead}} = Dashboard.discard_job(inserted.id)
+    assert {:ok, discarded} = Dashboard.discard_job(inserted.id)
+    assert discarded.state == :discarded
+    assert discarded.last_error == ":dashboard_discard"
   end
 
   test "discard_job discards failed jobs" do
@@ -285,6 +285,10 @@ defmodule Kathikon.DashboardTest do
   end
 
   test "retry_jobs reports per-job errors" do
+    # A slower backend lets a live dispatcher claim the retryable job first.
+    Kathikon.pause_queue(:default)
+    on_exit(fn -> Kathikon.resume_queue(:default) end)
+
     retryable =
       Job.build(Kathikon.Workers.FailWorker, %{}, queue: :default)
       |> Map.put(:state, :retryable)
@@ -329,6 +333,10 @@ defmodule Kathikon.DashboardTest do
   end
 
   test "cancel_jobs skips running jobs" do
+    # A live dispatcher would claim these fixtures on a slower backend.
+    Kathikon.pause_queue(:default)
+    on_exit(fn -> Kathikon.resume_queue(:default) end)
+
     {:ok, job} = Kathikon.insert(Kathikon.Workers.SuccessWorker, %{}, queue: :default)
 
     running =
@@ -616,7 +624,15 @@ defmodule Mix.Tasks.Kathikon.OpsTest do
     assert detail =~ "history events:"
   end
 
+  # The jobs live on a queue with no dispatcher, so `resume` cannot let one
+  # claim them before `cancel` and `retry` run. `rerun` starts that queue.
+  @ops_queue :ops_task_test
+
   test "pause, resume, cancel, retry, rerun, purge, and prune" do
+    # A live dispatcher would claim these fixtures on a slower backend.
+    Kathikon.pause_queue(:default)
+    on_exit(fn -> Kathikon.resume_queue(:default) end)
+    on_exit(fn -> Kathikon.TestSupport.stop_dispatcher(@ops_queue) end)
     available = insert_ops_job(:available)
     retryable = insert_ops_job(:retryable)
     completed = insert_ops_job(:completed)
@@ -624,6 +640,9 @@ defmodule Mix.Tasks.Kathikon.OpsTest do
 
     assert capture_io(fn -> Ops.run(["pause", "--all"]) end) =~ "ok"
     assert capture_io(fn -> Ops.run(["resume", "--queue", "default"]) end) =~ "ok"
+
+    # Keep the dispatcher from claiming the fixtures while the CLI runs.
+    Kathikon.pause_queue(:default)
 
     assert capture_io(fn -> Ops.run(["cancel", available.id]) end) =~ "state=cancelled"
 
@@ -633,7 +652,7 @@ defmodule Mix.Tasks.Kathikon.OpsTest do
 
     bulk =
       capture_io(fn ->
-        Ops.run(["retry", "--queue", "default"])
+        Ops.run(["retry", "--queue", Atom.to_string(@ops_queue)])
       end)
 
     assert bulk =~ "succeeded:"
@@ -678,7 +697,7 @@ defmodule Mix.Tasks.Kathikon.OpsTest do
 
   defp insert_ops_job(state) do
     job =
-      Job.build(Kathikon.Workers.SuccessWorker, %{}, queue: :default)
+      Job.build(Kathikon.Workers.SuccessWorker, %{}, queue: @ops_queue)
       |> Map.put(:state, state)
 
     {:ok, inserted} = Storage.insert(job)

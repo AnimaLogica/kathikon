@@ -43,6 +43,13 @@ defmodule Kathikon.TestSupport do
     end
   end
 
+  def dispatcher_pid(queue) do
+    case Registry.lookup(Kathikon.Registry, {:dispatcher, queue}) do
+      [{pid, _}] -> pid
+      [] -> nil
+    end
+  end
+
   def stop_runtime! do
     Application.stop(:kathikon)
     :ok
@@ -88,6 +95,7 @@ defmodule Kathikon.TestSupport do
       {:ok, stub_job(id, changes)}
     end)
 
+    Mox.stub(@mock, :clear_unique_index, fn _cutoff -> 0 end)
     Mox.stub(@mock, :insert, fn job -> {:ok, job} end)
     Mox.stub(@mock, :insert_job, fn job -> {:ok, job.id} end)
     Mox.stub(@mock, :fetch, fn _ -> {:error, :not_found} end)
@@ -112,6 +120,7 @@ defmodule Kathikon.TestSupport do
     Mox.stub(@mock, :list_history, fn _ -> {:ok, []} end)
     Mox.stub(@mock, :promote_scheduled, fn _ -> 0 end)
     Mox.stub(@mock, :prunable_jobs, fn _ -> [] end)
+    Mox.stub(@mock, :prune, fn _cutoff, _limit -> {0, []} end)
     Mox.stub(@mock, :delete, fn _ -> :ok end)
     Mox.stub(@mock, :all, fn -> [] end)
     Mox.stub(@mock, :setup, fn -> :ok end)

@@ -24,8 +24,22 @@ defmodule Kathikon.TelemetryTest do
                     %{queue: :default, job_id: "abc"}}
   end
 
+  test "events/0 matches the events listed in the telemetry guide" do
+    guide = File.read!("docs/guides/telemetry-and-observability.md")
+
+    documented =
+      ~r/^\| `\[(:kathikon(?:, :\w+)+)\]`/m
+      |> Regex.scan(guide, capture: :all_but_first)
+      |> Enum.map(fn [names] ->
+        names |> String.split(", :") |> Enum.map(&String.to_atom(String.trim_leading(&1, ":")))
+      end)
+
+    assert Enum.sort(documented) == Enum.sort(Telemetry.events())
+  end
+
   test "attach_default_logger logs events" do
     :telemetry.detach("kathikon-default-logger")
+    on_exit(fn -> :telemetry.detach("kathikon-default-logger") end)
 
     assert :ok = Telemetry.attach_default_logger()
     assert {:error, :already_exists} = Telemetry.attach_default_logger()
