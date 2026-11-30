@@ -184,14 +184,22 @@ jobs:
         run: mix compile --warnings-as-errors
       - name: Start epmd
         run: epmd -daemon
+      # Both runs export coverage data for the Coverage job, which merges it into
+      # one report. `coveralls.json` does not check the threshold, which only
+      # the merged report has to meet.
       - name: Run the whole suite on the Ecto backend
-        run: mix test --trace --exclude async_timing
+        run: mix coveralls.json --trace --exclude async_timing --export-coverage mysql-${{ matrix.mysql }}-ecto
       # The Mnesia tests run in the PostgreSQL job. These files are the ones that use the
       # database, and `--only ecto` would drop the per-database excludes.
       - name: Run the Ecto tests and the storage contract (default backend)
         env:
           KATHIKON_TEST_STORAGE: ""
-        run: mix test test/doctests/storage_ecto_test.exs test/kathikon/storage_contract_ecto_test.exs test/kathikon/storage_ecto_dialect_test.exs test/kathikon/storage_ecto_mysql_test.exs test/kathikon/storage_ecto_test.exs test/kathikon/uniqueness_test.exs --exclude async_timing
+        run: mix coveralls.json test/doctests/storage_ecto_test.exs test/kathikon/storage_contract_ecto_test.exs test/kathikon/storage_ecto_dialect_test.exs test/kathikon/storage_ecto_mysql_test.exs test/kathikon/storage_ecto_test.exs test/kathikon/uniqueness_test.exs --exclude async_timing --export-coverage mysql-${{ matrix.mysql }}-default
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverdata-mysql-${{ matrix.mysql }}
+          path: cover/*.coverdata
+          retention-days: 1
 
   test-ecto-sqlite:
     name: Test on Ecto (SQLite)
@@ -220,18 +228,31 @@ jobs:
         run: mix compile --warnings-as-errors
       - name: Start epmd
         run: epmd -daemon
+      # Both runs export coverage data for the Coverage job, which merges it into
+      # one report. `coveralls.json` does not check the threshold, which only
+      # the merged report has to meet.
       - name: Run the whole suite on the Ecto backend
-        run: mix test --trace --exclude async_timing
+        run: mix coveralls.json --trace --exclude async_timing --export-coverage sqlite-ecto
       # The Mnesia tests run in the PostgreSQL job. These files are the ones that use the
       # database, and `--only ecto` would drop the per-database excludes.
       - name: Run the Ecto tests and the storage contract (default backend)
         env:
           KATHIKON_TEST_STORAGE: ""
-        run: mix test test/doctests/storage_ecto_test.exs test/kathikon/storage_contract_ecto_test.exs test/kathikon/storage_ecto_dialect_test.exs test/kathikon/storage_ecto_mysql_test.exs test/kathikon/storage_ecto_test.exs test/kathikon/uniqueness_test.exs --exclude async_timing
+        run: mix coveralls.json test/doctests/storage_ecto_test.exs test/kathikon/storage_contract_ecto_test.exs test/kathikon/storage_ecto_dialect_test.exs test/kathikon/storage_ecto_mysql_test.exs test/kathikon/storage_ecto_test.exs test/kathikon/uniqueness_test.exs --exclude async_timing --export-coverage sqlite-default
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverdata-sqlite
+          path: cover/*.coverdata
+          retention-days: 1
 
+  # Merges the coverage of the default suite (Mnesia, with the Ecto tests on
+  # PostgreSQL), the whole suite on the Ecto backend on PostgreSQL, and the
+  # MySQL and SQLite jobs' exports, then posts one report and checks the
+  # threshold against it.
   coverage:
     name: Coverage
     runs-on: ubuntu-latest
+    needs: [test-ecto-mysql, test-ecto-sqlite]
     env:
       MIX_ENV: test
     services:
@@ -266,12 +287,19 @@ jobs:
         run: mix compile
       - name: Start epmd
         run: epmd -daemon
-      - name: Push coverage to Coveralls
+      - name: Run the whole suite on the Ecto backend (PostgreSQL)
+        env:
+          KATHIKON_TEST_STORAGE: ecto
+        run: mix coveralls.json --exclude async_timing --export-coverage postgres-ecto
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: coverdata-*
+          path: cover
+          merge-multiple: true
+      - name: Push the merged coverage to Coveralls and check the threshold
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: mix coveralls.github --exclude async_timing
-      - name: Check coverage threshold
-        run: mix coveralls --exclude async_timing
+        run: mix coveralls.multiple --type github --type local --exclude async_timing --import-cover cover
 
   security:
     name: Security

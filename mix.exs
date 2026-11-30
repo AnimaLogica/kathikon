@@ -29,6 +29,8 @@ defmodule Kathikon.MixProject do
         "coveralls.post": :test,
         "coveralls.html": :test,
         "coveralls.json": :test,
+        "coveralls.github": :test,
+        "coveralls.multiple": :test,
         sobelow: :dev
       ]
     ]
