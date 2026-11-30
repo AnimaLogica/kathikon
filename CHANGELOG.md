@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- On the Ecto backend, a single insert that writes nothing (`{:error, :unique}` with `on_conflict: :error`, or `{:error, {:already_exists, id}}`) returns its error without rolling back. Inside the app's own transaction it used to roll back the whole transaction.
 - The pruner deletes in batches of `prune_batch_size` (default 500), oldest first, one transaction per batch, for at most 5 seconds per tick. It used to load every prunable job with its payload and delete them one transaction each, on every node at once. On the Ecto backend a batch reads only the columns and skips rows another node's pruner holds (`FOR UPDATE SKIP LOCKED`). A backend without `prune/2` is pruned as before.
 - The dispatchers, the promoter, the pruner and the cron tick survive storage errors. A lost connection, a database driver error or a pool timeout is logged and retried with a backoff that doubles up to 30 seconds, instead of crashing the process. A short database outage used to stop the whole `:kathikon` application within seconds. Other exceptions still crash the process.
 - A dispatcher keeps the result of a job that finished during an outage and writes it once storage answers, instead of dropping it and leaving the job `running`.
@@ -50,6 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- The deploying guide shows how many transactions Kathikon sends to the database when idle (`nodes × (queues × 1000 / poll_interval + 2 × 1000 / scheduler_interval)`), recommends `poll_interval: 1_000` or more on the Ecto backend, and says how to size `pool_size` (the app's need plus `queues + 2` per node, within the database's connection limit). The default `poll_interval` stays 200 ms for Mnesia.
+- The Ecto backend guide has a section on enqueueing in your own transaction (`Repo.transaction/1` and `Ecto.Multi`), with what happens to events, locks and errors before the commit.
 - New [Ecto backend guide](docs/guides/ecto-backend.md): install, configuration, migration, supervision order, how claims and uniqueness work, and enqueueing from `mix run` or `eval`.
 - Storage, storage and embedding, and configuration guides cover the Ecto backend and the `repo`, `autostart` and `dispatch` keys. Dependency examples and the documentation index target v0.6.0.
 - Every public module, type, function and callback has a description, its arguments and options, its return values and errors, and an example. About 310 examples run as doctests. The implementation examples in the `Kathikon.Worker`, `Kathikon.Storage`, `Kathikon.Scheduler.Behaviour` and `Kathikon.Scheduler.Quantum.Scheduler` docs are compiled and run by the test suite.

@@ -34,7 +34,7 @@ config :kathikon,
 | Key | Default | Description |
 |-----|---------|-------------|
 | `:queues` | `[default: [concurrency: 10]]` | Queue names and per-queue options |
-| `:poll_interval` | `200` | Dispatcher poll period (ms) |
+| `:poll_interval` | `200` | Dispatcher poll period (ms), for every queue. Use `1_000` or more on the Ecto backend |
 | `:scheduler_interval` | `1000` | Scheduler tick period (ms) |
 | `:prune_interval` | `60000` | Pruner tick period (ms) |
 | `:retention_period` | `604800000` (7 days) | How long the pruner keeps terminal jobs (ms) |
@@ -106,6 +106,8 @@ config :kathikon,
 ```
 
 See the [Ecto backend guide](ecto-backend.md) for the migration and the supervision order.
+
+On a database, each dispatcher runs a claim transaction every `poll_interval`, even when its queue is empty. Set `poll_interval: 1_000` or more, and size the repo's `pool_size` for Kathikon as well as your app. See [Set the poll interval and size the connection pool](deploying.md#2-set-the-poll-interval-and-size-the-connection-pool).
 
 `undecodable` (default `:skip`) decides what a claim does with a job this node cannot decode, for example one whose worker module only exists in another release: `:skip` leaves it for another node, `:cancel` cancels it. See [Args and rolling deploys](ecto-backend.md#args-and-rolling-deploys).
 

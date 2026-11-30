@@ -45,6 +45,8 @@ Every `poll_interval` milliseconds (default `200`) a dispatcher:
 4. Starts a separate process for each job, which calls `perform/1`.
 5. Writes the outcome to storage when `perform/1` returns.
 
+On Mnesia the default of 200 ms costs little. On the Ecto backend every poll is a database transaction, even on an empty queue, so use `1_000` or more (see [Set the poll interval and size the connection pool](deploying.md#2-set-the-poll-interval-and-size-the-connection-pool)).
+
 ```elixir
 # Two thumbnail jobs run in parallel and a third waits.
 config :kathikon,

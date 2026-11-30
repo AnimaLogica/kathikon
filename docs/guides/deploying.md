@@ -67,9 +67,34 @@ Kathikon keeps its tables (`kathikon_jobs`, `kathikon_history`, `kathikon_batche
 
 On MySQL, Kathikon runs its own transactions at `READ COMMITTED`, so you do not change your repo's isolation level. Check for lock-wait timeouts in the server log if claims slow down: InnoDB's `innodb_lock_wait_timeout` (50 seconds by default) bounds how long a transaction can wait for a row.
 
-### 2. Size the connection pool for both your app and Kathikon
+### 2. Set the poll interval and size the connection pool
 
-Every poll, claim and state change goes through the Ecto repo, so Kathikon shares `pool_size` with your app. Start from the pool size your app already uses, and increase it when the repo's query queue time rises under load.
+Every poll, claim and state change goes through the Ecto repo, so Kathikon shares `pool_size` with your app.
+
+**What Kathikon sends when idle.** Each dispatcher runs one claim transaction every `poll_interval` milliseconds, even when its queue is empty. It skips the claim only while the queue is paused or all its `concurrency` slots are busy. Each node also runs the promoter and the cron tick once every `scheduler_interval`, and the pruner once every `prune_interval`. Across the cluster that comes to about:
+
+```
+transactions per second = nodes × (queues × 1000 / poll_interval + 2 × 1000 / scheduler_interval)
+```
+
+| Setup | `poll_interval` | Idle transactions per second |
+|-------|-----------------|------------------------------|
+| 10 nodes, 5 queues | `200` (the default) | 10 × (25 + 2) = 270 |
+| 10 nodes, 5 queues | `1_000` | 10 × (5 + 2) = 70 |
+| 3 nodes, 2 queues | `1_000` | 3 × (2 + 2) = 12 |
+
+The default of 200 ms suits Mnesia, where a claim is a local transaction in memory. On a database, set `poll_interval` to `1_000` or more. A job then waits up to a second to start, and a scheduled job up to `scheduler_interval` plus `poll_interval` after it is due. `poll_interval` applies to every queue on the node.
+
+```elixir
+config :kathikon,
+  storage_backend: Kathikon.Storage.Ecto,
+  repo: MyApp.Repo,
+  poll_interval: 1_000
+```
+
+**Pool size.** At worst every dispatcher claims at the same moment the promoter and the cron tick run, so Kathikon needs about `queues + 2` connections at once on each node. It also writes one short transaction for each job that finishes. Set `pool_size` to at least what your app needs plus `queues + 2`. If your workers use the repo, add the queues' total `concurrency` as well, since every running job can hold a connection. Check the total against the database's limit: every node opens its own pool, so the database sees `nodes × pool_size` connections (PostgreSQL's `max_connections` defaults to 100, MySQL's `max_connections` to 151).
+
+Raise the pool further when the repo's queue time (the `:queue_time` measurement of your repo's `[:my_app, :repo, :query]` telemetry event) grows under load, or when `[:kathikon, :storage, :error]` reports pool timeouts. On SQLite, keep the pool small instead: writers wait for one lock, so more connections only add waiting.
 
 ### 3. Start the repo before Kathikon, on every node
 
@@ -120,6 +145,7 @@ While the database is down, `Kathikon.insert/3` returns or raises the repo's err
 
 - The migration has run on the target database: `mix ecto.migrate`, or your release's migrate task.
 - Each node starts with `autostart: false` and the repo first.
+- `poll_interval` is `1_000` or more, and `pool_size` covers your app plus `queues + 2` on each node, within the database's connection limit.
 - A test job completes end to end: `bin/my_app eval 'Kathikon.insert(MyApp.SomeWorker, %{})'`, then `Kathikon.fetch/1` on the job id shows `:completed` after the job has run.
 
 ## Related

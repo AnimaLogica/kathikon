@@ -151,7 +151,12 @@ defmodule Kathikon.Config do
   milliseconds.
 
   Config key: `:poll_interval`. Default: `200`. A dispatcher reads it when it
-  starts.
+  starts. It applies to every queue.
+
+  Each poll of a queue with free slots is one storage transaction, even when
+  the queue is empty. That is cheap on Mnesia. On the Ecto backend use `1_000`
+  or more; "Set the poll interval and size the connection pool" in
+  `docs/guides/deploying.md` has the arithmetic.
 
   ## Examples
 

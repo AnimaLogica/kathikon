@@ -16,7 +16,7 @@ defmodule Kathikon.Telemetry do
 
   | Event | Emitted when | Measurements | Metadata |
   |-------|--------------|--------------|----------|
-  | `[:kathikon, :job, :inserted]` | `Kathikon.insert/3` wrote a job. | `%{}` | Job metadata. `:state` is `:available` or `:scheduled`, `:attempt` is `0`. |
+  | `[:kathikon, :job, :inserted]` | `Kathikon.insert/3` wrote a job. On the Ecto backend inside your own transaction, it fires at the insert, before the commit, and also when the transaction rolls back. | `%{}` | Job metadata. `:state` is `:available` or `:scheduled`, `:attempt` is `0`. |
   | `[:kathikon, :job, :inserted]` | `Kathikon.insert_many/2` with `telemetry: :per_job` wrote a job. | `%{}` | `:job_id`, `:queue`, `:worker`, `:state` only. |
   | `[:kathikon, :job, :inserted_many]` | `Kathikon.insert_many/2` committed a chunk. | `%{count: n}`, the ids returned for the chunk, coalesced ones included. | `%{}` |
   | `[:kathikon, :job, :coalesced]` | A unique `Kathikon.insert/3` matched an existing job and wrote nothing. | `%{count: 1}` | Job metadata of the existing job, plus `:submitted_queue`, the queue of the rejected insert. |

@@ -51,6 +51,8 @@ config :kathikon,
 
 `autostart: false` matters. The `:kathikon` application normally starts itself at boot, before your repo exists. With this flag it starts nothing, and you start Kathikon yourself, after the repo.
 
+Raise `poll_interval` from its default of 200 ms to `1_000` or more, and add Kathikon's connections to the repo's `pool_size`. Each dispatcher runs a claim transaction on every poll, even on an empty queue. [Set the poll interval and size the connection pool](deploying.md#2-set-the-poll-interval-and-size-the-connection-pool) has the arithmetic.
+
 ## Supervise Kathikon after your repo
 
 ```elixir
@@ -160,6 +162,38 @@ Two inserts with the same fingerprint cannot race past each other. Each insert l
 ## Bulk insert
 
 `insert_many/2` writes each chunk with multi-row inserts that skip ids that already exist, split into statements of at most 2,000 rows (`INSERT ... ON CONFLICT DO NOTHING` on PostgreSQL and SQLite. MySQL has no `RETURNING`, so it looks up the existing ids first). Chunks that carry uniqueness take a per-job path so each fingerprint is checked under its lock.
+
+## Enqueue in your own transaction
+
+On the Ecto backend, `Kathikon.insert/3` called inside your repo's transaction joins it. The job is written only if your transaction commits, so a job is never left behind for a business write that rolled back, and a committed write never lacks its job:
+
+```elixir
+MyApp.Repo.transaction(fn ->
+  {:ok, order} = MyApp.Repo.insert(order_changeset)
+  {:ok, _job} = Kathikon.insert(MyApp.SendReceiptWorker, %{"order_id" => order.id})
+  order
+end)
+```
+
+With `Ecto.Multi`, insert the job in a `run` step:
+
+```elixir
+Ecto.Multi.new()
+|> Ecto.Multi.insert(:order, order_changeset)
+|> Ecto.Multi.run(:receipt, fn _repo, %{order: order} ->
+  Kathikon.insert(MyApp.SendReceiptWorker, %{"order_id" => order.id})
+end)
+|> MyApp.Repo.transaction()
+```
+
+Other nodes and dispatchers see the job only after the commit. Until then, keep these in mind:
+
+- **Events and side effects happen at the insert, not at the commit.** `[:kathikon, :job, :inserted]` (or `:coalesced`, with its warning for a completed job) fires when the insert runs, and fires even if your transaction later rolls back: read it as "an insert was attempted". The node also starts the queue's dispatcher at that point. Count enqueued jobs from committed data, not from that event, if a rollback is possible.
+- **A unique insert holds its lock until your transaction ends.** Inserts with the same fingerprint wait for it: the advisory lock on PostgreSQL, and on MySQL the `kathikon_locks` row, which about 1 in 256 other fingerprints share. Keep transactions that enqueue unique jobs short.
+- **Errors.** `{:error, :unique}` (with `on_conflict: :error`) and `{:error, {:already_exists, id}}` write nothing and leave your transaction usable, so you can handle them and go on. Any other error from Kathikon inside your transaction, such as a storage failure, an `insert_many/2` with `on_error: :abort` that stops, or a batch operation that fails, rolls back Kathikon's part, and Ecto then rolls back your whole transaction: it returns `{:error, :rollback}`.
+- **MySQL.** Kathikon's own transactions run at `READ COMMITTED` and retry a deadlock up to three times. Inside your transaction it does neither: it runs at your transaction's isolation level, and a deadlock goes to your code. Under InnoDB's default `REPEATABLE READ` that is fine for inserts. Do not claim or change jobs inside a long transaction of your own.
+- **SQLite.** Kathikon starts its own transactions with `BEGIN IMMEDIATE`. Inside yours it cannot, so the write lock is taken at the first write and a second writer can hit `busy_timeout`. Start the transaction as immediate yourself: `MyApp.Repo.transaction(fun, mode: :immediate)`.
+- **Mnesia is different.** The default backend has its own transactions, so an insert there never joins your repo's transaction.
 
 ## Enqueue from a script or `mix run`
 

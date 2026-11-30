@@ -360,11 +360,16 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
       tx(fn ->
         job = Job.normalize(job)
 
-        if insert_row(job, nil) == :exists, do: abort({:already_exists, job.id})
+        case insert_row(job, nil) do
+          :exists ->
+            {:refused, {:already_exists, job.id}}
 
-        write_history_event(job.id, :inserted, nil, job.state, %{queue: job.queue})
-        job.id
+          :inserted ->
+            write_history_event(job.id, :inserted, nil, job.state, %{queue: job.queue})
+            job.id
+        end
       end)
+      |> refused()
     end
 
     def insert_job(job) when is_map(job) do
@@ -372,6 +377,13 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
       |> map_to_job()
       |> insert_job()
     end
+
+    # An insert that writes nothing (the id exists, or a unique conflict with
+    # `on_conflict: :error`) returns its error without rolling back. Inside the
+    # host app's own transaction, a rollback would doom that whole transaction;
+    # this way the app can handle the error and go on.
+    defp refused({:ok, {:refused, reason}}), do: {:error, reason}
+    defp refused(result), do: result
 
     @impl true
     def update(%Job{} = job) do
@@ -422,16 +434,20 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
             insert_unique_row!(job, unique)
         end
       end)
+      |> refused()
     end
 
     defp insert_unique_row!(job, unique) do
       job = Job.normalize(job)
 
-      if insert_row(job, unique.fingerprint) == :exists,
-        do: abort({:already_exists, job.id})
+      case insert_row(job, unique.fingerprint) do
+        :exists ->
+          {:refused, {:already_exists, job.id}}
 
-      write_history_event(job.id, :inserted, nil, job.state, %{queue: job.queue})
-      job
+        :inserted ->
+          write_history_event(job.id, :inserted, nil, job.state, %{queue: job.queue})
+          job
+      end
     end
 
     # One lock per fingerprint for the rest of the transaction, taken in sorted order
@@ -517,7 +533,7 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
     end
 
     defp resolve_unique_conflict(existing, %{on_conflict: :coalesce}), do: existing
-    defp resolve_unique_conflict(_existing, %{on_conflict: :error}), do: abort(:unique)
+    defp resolve_unique_conflict(_existing, %{on_conflict: :error}), do: {:refused, :unique}
 
     # -- claim / start ---------------------------------------------------------
 

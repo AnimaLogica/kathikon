@@ -202,6 +202,13 @@ defmodule Kathikon do
   coalesces into an existing job, no row is written and
   `[:kathikon, :job, :coalesced]` is emitted instead.
 
+  On `Kathikon.Storage.Ecto`, an insert inside your repo's transaction joins it:
+  the job is stored only if that transaction commits. The events above and the
+  dispatcher start still happen at the insert, also when the transaction later
+  rolls back. `{:error, :unique}` and `{:error, {:already_exists, id}}` leave the
+  transaction usable; other storage errors roll it back. See "Enqueue in your own
+  transaction" in `docs/guides/ecto-backend.md`.
+
   ## Arguments
 
     * `worker` - a module that implements `Kathikon.Worker`.
