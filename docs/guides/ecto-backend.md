@@ -88,7 +88,7 @@ end
 mix ecto.migrate
 ```
 
-The migration reads your repo's adapter and creates the tables for it. It creates four tables, and a fifth on MySQL:
+The migration reads your repo's adapter and creates the tables for it. It creates five tables, and a sixth on MySQL:
 
 | Table | Purpose |
 |-------|---------|
@@ -96,9 +96,27 @@ The migration reads your repo's adapter and creates the tables for it. It create
 | `kathikon_history` | Lifecycle events |
 | `kathikon_batches` | Batch coordination |
 | `kathikon_schedules` | Cron schedules for the built-in scheduler |
+| `kathikon_meta` | The schema version |
 | `kathikon_locks` | MySQL only. 256 rows that serialize unique inserts |
 
 In a release, run migrations the way you run your app's others (`MyApp.Release.migrate/0`). Run them before the new code starts.
+
+### Upgrading the schema
+
+The Kathikon schema is versioned, and this release needs version 1. The migration records the version it reached in `kathikon_meta`, and Kathikon checks it at startup: if the tables are older than the code needs, startup fails with a message that names the migration to run.
+
+When a later release needs a new version, its changelog says so. Add a migration that pins that version, so it keeps doing the same thing after later upgrades:
+
+```elixir
+defmodule MyApp.Repo.Migrations.UpgradeKathikonToV2 do
+  use Ecto.Migration
+
+  def up, do: Kathikon.Storage.Ecto.Migration.up(version: 2)
+  def down, do: Kathikon.Storage.Ecto.Migration.down(version: 2)
+end
+```
+
+`up/1` runs only the steps between the recorded version and the one you name. `down(version: n)` undoes the steps down to version `n`, and `down/0` drops every Kathikon table. A schema newer than the code is accepted, so nodes of the previous release keep running while a rolling deploy migrates ahead of them. See `Kathikon.Storage.Ecto.Migration` for the details.
 
 ## What is stored
 
@@ -110,6 +128,18 @@ That choice has two effects:
 - You cannot query job args with SQL, and another language cannot read them. If you need that, keep args small and store a reference to your own table.
 
 Payloads are decoded with `binary_to_term/2` and the `:safe` option.
+
+### Args and rolling deploys
+
+The `:safe` option refuses to create atoms, so a node cannot decode a job whose payload names an atom it does not have. The worker module is one such atom. During a rolling deploy that adds a worker, nodes still on the old release cannot read the new worker's jobs; after one that removes a worker, the new nodes cannot read the old worker's queued jobs. Args that hold atoms, such as `%{"mode" => :fast}`, have the same problem on nodes whose code never mentions that atom.
+
+Kathikon does not discard such a job, because another node may be able to run it. A claim leaves it `:available` and the node skips it for 10 minutes, logs a warning and emits `[:kathikon, :job, :undecodable]` once. The dashboard and `Kathikon.all/0` show it as a stub with `error: :undecodable`, and you can cancel it there. `Kathikon.fetch/1` returns `{:error, :undecodable}` on that node. If every node that polls a queue always runs the same code, `config :kathikon, undecodable: :cancel` cancels such jobs at the claim instead.
+
+To avoid it:
+
+- Use strings, numbers, lists and maps with string keys in args, not atoms.
+- Remove a worker module only after its queued and scheduled jobs have run. Pause the queue or stop enqueueing first.
+- When you add a worker, expect old nodes to skip its jobs until the deploy finishes.
 
 ## Queues, and how a claim works
 

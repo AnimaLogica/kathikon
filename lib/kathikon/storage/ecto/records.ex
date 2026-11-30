@@ -50,6 +50,7 @@ if Code.ensure_loaded?(Ecto.Schema) do
 
     @primary_key {:id, :string, autogenerate: false}
     schema "kathikon_schedules" do
+      field(:last_fired_at, :utc_datetime_usec)
       field(:payload, :binary)
     end
   end

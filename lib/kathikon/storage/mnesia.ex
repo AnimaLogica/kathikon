@@ -718,6 +718,36 @@ defmodule Kathikon.Storage.Mnesia do
     |> elem(1)
   end
 
+  # Mnesia has no index on the finish time, so the batch is chosen from a scan,
+  # but each tick's deletes run in bounded transactions.
+  @impl true
+  def prune(cutoff, limit) when is_integer(limit) and limit > 0 do
+    {:atomic, pruned} =
+      transaction(fn ->
+        all_jobs()
+        |> Enum.filter(fn job ->
+          job.state in [:completed, :cancelled, :discarded] and prunable?(job, cutoff)
+        end)
+        |> Enum.sort_by(&finished_at_usec/1)
+        |> Enum.take(limit)
+        |> Enum.map(fn job ->
+          _ = clear_unique_for_job_id(job.id)
+          _ = :mnesia.delete({@jobs, job.id})
+          _ = delete_history_for_job(job.id)
+          %{id: job.id, queue: job.queue, state: job.state}
+        end)
+      end)
+
+    {length(pruned), pruned}
+  end
+
+  defp finished_at_usec(job) do
+    case job.completed_at || job.discarded_at || job.cancelled_at || job.inserted_at do
+      %DateTime{} = at -> DateTime.to_unix(at, :microsecond)
+      _ -> 0
+    end
+  end
+
   @impl true
   def delete(id) do
     _ =
@@ -1030,6 +1060,34 @@ defmodule Kathikon.Storage.Mnesia do
       schedule
     end)
     |> normalize_transaction()
+  end
+
+  # The write lock makes a second caller wait until the first commits. Writes
+  # the function makes through Kathikon run in nested transactions, so they
+  # commit or abort with this one.
+  @impl true
+  def lock_schedule(id, fun) when is_function(fun, 1) do
+    transaction(fn ->
+      case :mnesia.read(@schedules, id, :write) do
+        [{_, _, binary}] -> apply_schedule_fun(fun, decode_term(binary))
+        [] -> abort(:not_found)
+      end
+    end)
+    |> normalize_transaction()
+  end
+
+  defp apply_schedule_fun(fun, schedule) do
+    case fun.(schedule) do
+      {:write, updated, result} ->
+        :mnesia.write({@schedules, updated.id, :erlang.term_to_binary(updated)})
+        result
+
+      {:ok, result} ->
+        result
+
+      {:error, reason} ->
+        abort(reason)
+    end
   end
 
   @impl true

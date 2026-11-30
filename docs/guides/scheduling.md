@@ -144,6 +144,10 @@ The built-in parser reads five fields (`minute hour day-of-month month day-of-we
 
 The optional [Quantum adapter](../quantum_adapter.md) checks expressions with the same parser.
 
+## Cron on several nodes
+
+Every node runs the cron tick. Each run of a schedule still fires once: the tick inserts the job and records the run in one transaction while it holds a lock on the schedule, so a node that ticks at the same moment waits and then finds the run already fired. If the insert fails, the whole run is rolled back and the next tick tries again. Changing a schedule with `Kathikon.Cron.update/2` takes the same lock. This holds on Mnesia and on every database of the Ecto backend. A custom storage backend gets it by implementing `c:Kathikon.Storage.lock_schedule/2`.
+
 ## Related
 
 - `Kathikon.Scheduler.Promoter`

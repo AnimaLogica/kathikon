@@ -1,7 +1,7 @@
 if Code.ensure_loaded?(Ecto.Migration) do
   defmodule Kathikon.Storage.Ecto.Migration do
     @moduledoc """
-    Creates and drops the tables used by `Kathikon.Storage.Ecto`.
+    Creates, upgrades and drops the tables used by `Kathikon.Storage.Ecto`.
 
     Kathikon is a library, so it does not write into your `priv/repo/migrations`.
     Generate a migration in your app with `mix ecto.gen.migration add_kathikon`, and
@@ -20,10 +20,38 @@ if Code.ensure_loaded?(Ecto.Migration) do
     app's others, before the new code starts. The module is compiled only when
     `ecto_sql` is available.
 
-    `up/0` and `down/0` use the Ecto migration DSL, so they run only inside a migration
+    `up/1` and `down/1` use the Ecto migration DSL, so they run only inside a migration
     (`Ecto.Migrator` supplies the runner). They have no doctests for that reason. A test
     in Kathikon's suite compiles the example above from this documentation and runs it
     with `Ecto.Migrator`.
+
+    ## Versions
+
+    The schema is versioned. The current version is 1 (`current_version/0`). The
+    version an install has reached is stored in the `kathikon_meta` table, and
+    Kathikon checks it when it starts: when it is lower than the
+    version the code needs, Kathikon refuses to start and names the migration to run.
+
+    `up/1` migrates from the stored version up to `:version` (default: the current
+    version), running only the steps that are missing, so running it again does
+    nothing. `down/1` undoes the steps from the stored version down to `:version`
+    (default 1, which drops every table).
+
+    When a later Kathikon release needs a new version, it says so in its changelog.
+    Add a new migration in your app that pins the version, so the migration keeps
+    doing the same thing when you upgrade Kathikon again:
+
+    ```elixir
+    defmodule MyApp.Repo.Migrations.UpgradeKathikonToV2 do
+      use Ecto.Migration
+
+      def up, do: Kathikon.Storage.Ecto.Migration.up(version: 2)
+      def down, do: Kathikon.Storage.Ecto.Migration.down(version: 2)
+    end
+    ```
+
+    Your first migration can call `up/0` without a version, as above, or pin
+    `up(version: 1)`.
 
     The migration reads the adapter of your repo and creates the tables for it. It
     raises `ArgumentError` for an adapter Kathikon does not support (PostgreSQL, MySQL 8
@@ -46,7 +74,10 @@ if Code.ensure_loaded?(Ecto.Migration) do
         primary key), `parent_job_id` (text), `status` (text, not null) and `payload`
         (`bytea`, not null).
       * `kathikon_schedules` - cron schedules for the built-in scheduler. Columns: `id`
-        (text, primary key) and `payload` (`bytea`, not null).
+        (text, primary key), `last_fired_at` (`utc_datetime_usec`, the time the
+        schedule last created a job, or `NULL`) and `payload` (`bytea`, not null).
+      * `kathikon_meta` - settings of the schema. Columns: `name` (text, primary key)
+        and `value` (text, not null). The row `version` holds the schema version.
       * `kathikon_locks` - MySQL only. 256 rows with one integer column `id`, seeded
         with 0 to 255. A unique insert locks the row its fingerprint maps to.
 
@@ -84,7 +115,8 @@ if Code.ensure_loaded?(Ecto.Migration) do
     MySQL differs more:
 
       * Key columns (`id`, `queue`, `state`, `batch_id`, `parent_job_id`,
-        `unique_fingerprint`, `job_id`, `status`) are `varchar` with the `utf8mb4_bin`
+        `unique_fingerprint`, `job_id`, `status`, and `name` in `kathikon_meta`) are
+        `varchar` with the `utf8mb4_bin`
         collation, because MySQL cannot index `TEXT` and its default collation ignores
         case. `payload` is `longblob`, because `blob` stops at 64 KB.
       * There are no partial indexes. `kathikon_jobs_claim_index` is on
@@ -99,224 +131,173 @@ if Code.ensure_loaded?(Ecto.Migration) do
     use Ecto.Migration
 
     alias Kathikon.Storage.Ecto.Dialect
+    alias Kathikon.Storage.Ecto.Migration.V1
 
-    # The migration DSL (`create`, `add`, `drop_if_exists`) returns structs that
-    # are meant to be ignored.
-    @dialyzer {:nowarn_function,
-               up: 0,
-               down: 0,
-               create_jobs: 1,
-               create_history: 1,
-               create_batches: 1,
-               create_schedules: 1,
-               create_locks: 1,
-               add_key: 4}
+    @current_version 1
+    @steps %{1 => V1}
+
+    # The migration DSL (`execute`) returns values that are meant to be ignored.
+    # `current_version/0` is typed as any version, not only today's.
+    @dialyzer {:nowarn_function, up: 1, down: 1, record_version: 1, current_version: 0}
 
     @doc """
-    Creates the Kathikon tables and their indexes: four, and a fifth on MySQL.
+    The schema version this release of Kathikon needs.
+
+    ## Examples
+
+        iex> Kathikon.Storage.Ecto.Migration.current_version()
+        1
+    """
+    @spec current_version() :: pos_integer()
+    def current_version, do: @current_version
+
+    @doc """
+    Creates or upgrades the Kathikon tables, up to a schema version.
 
     Call it from the `up/0` of a migration in your app. It runs the Ecto migration DSL,
     so it works only while `Ecto.Migrator` runs a migration. See the module
     documentation for the tables, columns and indexes.
 
-    Returns `:ok`. Raises the database error when a table already exists, because the
-    tables are created with `create table`, not `create_if_not_exists`.
+    ## Options
+
+      * `:version` - the version to migrate to, from 1 to `current_version/0`.
+        Default `current_version/0`.
+
+    ## Returns
+
+    `:ok`. When the stored version is already at or above `:version`, it does nothing.
+
+    ## Raises
+
+      * `ArgumentError` when `:version` is not between 1 and `current_version/0`, or
+        the repo's adapter is not supported.
+      * The database error when a table of a step already exists, for example tables
+        left from an install that did not record its version.
 
     ```elixir
     def up, do: Kathikon.Storage.Ecto.Migration.up()
     ```
     """
-    @spec up() :: :ok
-    def up do
+    @spec up(keyword()) :: :ok
+    def up(opts \\ []) do
+      target = version!(opts, @current_version)
       database = database()
-      create_jobs(database)
-      create_history(database)
-      create_batches(database)
-      create_schedules(database)
-      create_locks(database)
+      from = migrated_version(repo())
+
+      if from < target do
+        Enum.each((from + 1)..target//1, &step(&1).up(database))
+        record_version(target)
+      end
+
       :ok
     end
 
     @doc """
-    Drops the Kathikon tables with their indexes and all their rows.
+    Undoes the Kathikon schema steps from the stored version down to a version.
 
-    Call it from the `down/0` of the migration that calls `up/0`. Like `up/0`, it works
-    only inside a migration. The tables are dropped with `drop_if_exists`, so it also
-    succeeds when some tables are already gone.
+    Call it from the `down/0` of the migration that calls `up/1`. Like `up/1`, it works
+    only inside a migration.
 
-    Returns `:ok`. The jobs, history, batches and schedules are lost.
+    ## Options
+
+      * `:version` - the lowest version to undo, from 1 to `current_version/0`. The
+        schema is left at the version below it. Default `1`, which drops every Kathikon
+        table with all its rows.
+
+    ## Returns
+
+    `:ok`. With `version: 1` the jobs, history, batches and schedules are lost. The
+    tables are dropped with `drop_if_exists`, so it also succeeds when some tables are
+    already gone.
+
+    ## Raises
+
+    `ArgumentError` when `:version` is not between 1 and `current_version/0`.
 
     ```elixir
     def down, do: Kathikon.Storage.Ecto.Migration.down()
     ```
     """
-    @spec down() :: :ok
-    def down do
-      drop_if_exists(table(:kathikon_locks))
-      drop_if_exists(table(:kathikon_schedules))
-      drop_if_exists(table(:kathikon_batches))
-      drop_if_exists(table(:kathikon_history))
-      drop_if_exists(table(:kathikon_jobs))
+    @spec down(keyword()) :: :ok
+    def down(opts \\ []) do
+      target = version!(opts, 1)
+      database = database()
+      # With no recorded version, undo from `target` anyway, so a half-created
+      # schema can still be dropped.
+      from = max(migrated_version(repo()), target)
+
+      Enum.each(from..target//-1, &step(&1).down(database))
+      if target > 1, do: record_version(target - 1)
       :ok
     end
 
+    @doc false
+    # The schema version recorded in `kathikon_meta`, or 0 when the table or the
+    # row is missing. Works inside and outside a migration.
+    @spec migrated_version(module()) :: non_neg_integer()
+    def migrated_version(repo) do
+      if meta_table?(repo, Dialect.for_repo(repo).name()) do
+        case repo.query!("SELECT value FROM kathikon_meta WHERE name = 'version'", [], log: false) do
+          %{rows: [[value]]} -> String.to_integer(value)
+          _ -> 0
+        end
+      else
+        0
+      end
+    end
+
+    defp version!(opts, default) do
+      case Keyword.get(opts, :version, default) do
+        version when is_integer(version) and version in 1..@current_version//1 ->
+          version
+
+        other ->
+          raise ArgumentError,
+                "expected :version to be an integer from 1 to #{@current_version}, " <>
+                  "got: #{inspect(other)}"
+      end
+    end
+
+    defp step(version), do: Map.fetch!(@steps, version)
+
     defp database, do: Dialect.for_repo(repo()).name()
 
-    # Key columns. MySQL cannot index TEXT without a prefix length, and its default
-    # collation ignores case, so a key is a `varchar` with a binary collation there.
-    defp key_type(:mysql, size), do: {:string, [size: size, collation: "utf8mb4_bin"]}
-    defp key_type(_database, _size), do: {:text, []}
-
-    defp add_key(database, name, size, opts) do
-      {type, extra} = key_type(database, size)
-      add(name, type, Keyword.merge(extra, opts))
+    # The DSL runs these after the steps' table changes, in order.
+    defp record_version(version) do
+      execute("DELETE FROM kathikon_meta WHERE name = 'version'")
+      execute("INSERT INTO kathikon_meta (name, value) VALUES ('version', '#{version}')")
     end
 
-    # MySQL's `blob` stops at 64 KB, and a payload holds the whole job.
-    defp payload_type(:mysql), do: :longblob
-    defp payload_type(_database), do: :binary
+    # A failed query aborts a PostgreSQL transaction, and a migration runs in one,
+    # so the table is looked up in the catalog instead of queried.
+    defp meta_table?(repo, :postgres) do
+      %{rows: [[found]]} =
+        repo.query!("SELECT to_regclass('kathikon_meta') IS NOT NULL", [], log: false)
 
-    # MySQL has no partial indexes, so there the `where` clause is dropped and the
-    # index covers every row.
-    defp index_opts(:mysql, name, _where), do: [name: name]
-    defp index_opts(_database, name, where), do: [name: name, where: where]
+      found
+    end
 
-    defp create_jobs(database) do
-      create table(:kathikon_jobs, primary_key: false) do
-        add_key(database, :id, 255, primary_key: true)
-        add_key(database, :queue, 255, null: false)
-        add(:worker, :text, null: false)
-        add_key(database, :state, 32, null: false)
-        add(:priority, :integer, null: false, default: 0)
-        add(:available_at, :utc_datetime_usec)
-        add(:scheduled_at, :utc_datetime_usec)
-        add(:inserted_at, :utc_datetime_usec, null: false)
-        add(:finished_at, :utc_datetime_usec)
-        add_key(database, :batch_id, 255, [])
-        add_key(database, :parent_job_id, 255, [])
-        add_key(database, :unique_fingerprint, 255, [])
-        add(:payload, payload_type(database), null: false)
-      end
-
-      create(claim_index(database))
-
-      create(
-        index(
-          :kathikon_jobs,
-          scheduled_columns(database),
-          index_opts(database, :kathikon_jobs_scheduled_index, "state = 'scheduled'")
+    defp meta_table?(repo, :mysql) do
+      %{rows: [[count]]} =
+        repo.query!(
+          "SELECT COUNT(*) FROM information_schema.tables " <>
+            "WHERE table_schema = DATABASE() AND table_name = 'kathikon_meta'",
+          [],
+          log: false
         )
-      )
 
-      create(index(:kathikon_jobs, [:state, :finished_at], name: :kathikon_jobs_prune_index))
+      count > 0
+    end
 
-      create(
-        index(:kathikon_jobs, [:queue, :state, :inserted_at], name: :kathikon_jobs_list_index)
-      )
-
-      create(
-        index(
-          :kathikon_jobs,
-          [:unique_fingerprint, :inserted_at],
-          index_opts(database, :kathikon_jobs_unique_index, "unique_fingerprint IS NOT NULL")
+    defp meta_table?(repo, :sqlite) do
+      %{rows: [[count]]} =
+        repo.query!(
+          "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'kathikon_meta'",
+          [],
+          log: false
         )
-      )
 
-      create(
-        index(
-          :kathikon_jobs,
-          [:batch_id],
-          index_opts(database, :kathikon_jobs_batch_index, "batch_id IS NOT NULL")
-        )
-      )
+      count > 0
     end
-
-    # MySQL cannot index only the claimable rows, so `state` joins the key: the claim
-    # then reads just the `available` and `retryable` entries of the queue, one state at
-    # a time, in claim order. `inserted_at` ends the key because it ends the claim's
-    # `ORDER BY`, and an ordered index scan is what lets `SKIP LOCKED` lock only the rows
-    # that the claim returns.
-    defp claim_index(:mysql) do
-      index(:kathikon_jobs, [:queue, :state, "priority DESC", :available_at, :inserted_at],
-        name: :kathikon_jobs_claim_index
-      )
-    end
-
-    defp claim_index(database) do
-      index(
-        :kathikon_jobs,
-        [:queue, "priority DESC", :available_at],
-        index_opts(database, :kathikon_jobs_claim_index, "state IN ('available', 'retryable')")
-      )
-    end
-
-    defp scheduled_columns(:mysql), do: [:state, :scheduled_at]
-    defp scheduled_columns(_database), do: [:scheduled_at]
-
-    # PostgreSQL and MySQL order events that share an `inserted_at` with the `seq`
-    # column. SQLite has no such column and orders by `rowid`. MySQL needs the
-    # auto-increment column to be a key, so it is the primary key there and `id` is
-    # unique.
-    defp create_history(:mysql) do
-      create table(:kathikon_history, primary_key: false) do
-        add(:seq, :bigserial, primary_key: true)
-        add_key(:mysql, :id, 255, null: false)
-        add_key(:mysql, :job_id, 255, null: false)
-        add(:inserted_at, :utc_datetime_usec, null: false)
-        add(:payload, payload_type(:mysql), null: false)
-      end
-
-      create(unique_index(:kathikon_history, [:id], name: :kathikon_history_id_index))
-
-      create(
-        index(:kathikon_history, [:job_id, :inserted_at, :seq], name: :kathikon_history_job_index)
-      )
-    end
-
-    defp create_history(database) do
-      create table(:kathikon_history, primary_key: false) do
-        add(:id, :text, primary_key: true)
-        if database == :postgres, do: add(:seq, :bigserial)
-        add(:job_id, :text, null: false)
-        add(:inserted_at, :utc_datetime_usec, null: false)
-        add(:payload, :binary, null: false)
-      end
-
-      columns =
-        if database == :postgres, do: [:job_id, :inserted_at, :seq], else: [:job_id, :inserted_at]
-
-      create(index(:kathikon_history, columns, name: :kathikon_history_job_index))
-    end
-
-    defp create_batches(database) do
-      create table(:kathikon_batches, primary_key: false) do
-        add_key(database, :batch_id, 255, primary_key: true)
-        add_key(database, :parent_job_id, 255, [])
-        add_key(database, :status, 32, null: false)
-        add(:payload, payload_type(database), null: false)
-      end
-
-      create(index(:kathikon_batches, [:parent_job_id], name: :kathikon_batches_parent_index))
-    end
-
-    defp create_schedules(database) do
-      create table(:kathikon_schedules, primary_key: false) do
-        add_key(database, :id, 255, primary_key: true)
-        add(:payload, payload_type(database), null: false)
-      end
-    end
-
-    # MySQL has no advisory lock that ends with the transaction, so a unique insert
-    # locks one of these seeded rows instead. See `Kathikon.Storage.Ecto.Dialect.MySQL`.
-    defp create_locks(:mysql) do
-      create table(:kathikon_locks, primary_key: false) do
-        add(:id, :integer, primary_key: true)
-      end
-
-      values = Enum.map_join(0..(Dialect.lock_stripes() - 1), ", ", &"(#{&1})")
-      execute("INSERT INTO kathikon_locks (id) VALUES #{values}")
-    end
-
-    defp create_locks(_database), do: :ok
   end
 end

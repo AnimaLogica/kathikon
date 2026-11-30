@@ -32,6 +32,7 @@ defmodule Kathikon.Telemetry do
   | `[:kathikon, :job, :discard]` | `perform/1` returned `{:discard, reason}`. | `%{duration: d}` | Job metadata and `:duration`. |
   | `[:kathikon, :job, :cancel]` | `Kathikon.cancel/2` cancelled a job. | `%{}` | Job metadata. `:state` is `:cancelled`. |
   | `[:kathikon, :job, :prune]` | The pruner deleted a terminal job. | `%{}` | `:queue`, `:job_id`, `:state`. |
+  | `[:kathikon, :job, :undecodable]` | A claim on `Kathikon.Storage.Ecto` found a job whose payload this node cannot decode, for example because its worker module exists only in another release. Emitted once per job per node. | `%{count: 1}` | `:job_id`, `:queue`, `:worker` (the module name, a string), `:state`, `:node`, and `:action`: `:skipped` (left for another node) or `:cancelled` (with `undecodable: :cancel`). |
 
   Events that a dispatcher emits describe the job as it was claimed: `:state` is
   `:running` (except for `:completed`) and `:attempt` is the number of the attempt
@@ -58,6 +59,7 @@ defmodule Kathikon.Telemetry do
   | `[:kathikon, :scheduler, :fired]` | A cron schedule inserted its job. | `%{count: 1}` | `:worker`, `:schedule_id`, `:job_id` |
   | `[:kathikon, :pruner, :tick]` | The pruner deleted at least one job. | `%{pruned: n}` | `%{}` |
   | `[:kathikon, :dispatcher, :poll]` | A dispatcher claimed a job on a poll. | `%{count: 1}` | `:queue`, `:job_id` |
+  | `[:kathikon, :storage, :error]` | A dispatcher, the promoter, the pruner or the cron tick could not reach storage: the connection failed, the database driver returned an error, or the pool did not answer. The process waits longer before its next attempt (see "Ride out database outages" in `docs/guides/deploying.md`). | `%{count: 1}` | `:operation` (`:claim`, `:job_result`, `:batch_child_finished`, `:promote`, `:prune` or `:cron_tick`), `:error` (the exception, or `{:exit, reason}`), `:node` |
 
   ## Attaching a handler
 
@@ -109,7 +111,7 @@ defmodule Kathikon.Telemetry do
 
   ## The default logger
 
-  `attach_default_logger/0` logs most of these events at the `:info` level, for
+  `attach_default_logger/0` logs every event in `events/0` at the `:info` level, for
   development and debugging.
   """
 
@@ -135,22 +137,36 @@ defmodule Kathikon.Telemetry do
     [:job, :discard],
     [:job, :cancel],
     [:job, :prune],
+    [:job, :undecodable],
     [:batch, :started],
     [:batch, :completed],
     [:scheduler, :tick],
     [:scheduler, :cron_tick],
     [:scheduler, :fired],
     [:pruner, :tick],
-    [:dispatcher, :poll]
+    [:dispatcher, :poll],
+    [:storage, :error]
   ]
 
   @doc """
   Returns every event name Kathikon emits, each with the `[:kathikon]` prefix.
 
+  Takes no arguments and does not fail. Use it to attach one handler to every event.
+
   ## Examples
 
-      [:kathikon, :job, :inserted] in Kathikon.Telemetry.events()
-      #=> true
+      iex> [:kathikon, :job, :inserted] in Kathikon.Telemetry.events()
+      true
+
+      iex> Enum.all?(Kathikon.Telemetry.events(), &match?([:kathikon | _], &1))
+      true
+
+  Attach a handler to all events:
+
+      iex> handler = &MyApp.TelemetryForwarder.handle_event/4
+      iex> :ok = :telemetry.attach_many("doc-events", Kathikon.Telemetry.events(), handler, self())
+      iex> :telemetry.detach("doc-events")
+      :ok
   """
   @spec events() :: [[atom()]]
   def events, do: Enum.map(@events, &(@prefix ++ &1))
@@ -163,12 +179,8 @@ defmodule Kathikon.Telemetry do
   @doc """
   Attaches a handler that logs Kathikon events with `Logger` at the `:info` level.
 
-  The handler id is `"kathikon-default-logger"`. It logs these events: every
-  `[:kathikon, :job, ...]` event in the tables above except `:inserted_many`,
-  plus `[:kathikon, :job, :insert]` (an event that Kathikon does not emit), both
-  batch events, `[:kathikon, :scheduler, :tick]`, `[:kathikon, :scheduler, :fired]`,
-  `[:kathikon, :pruner, :tick]` and `[:kathikon, :dispatcher, :poll]`. It does not
-  log `[:kathikon, :scheduler, :cron_tick]`.
+  The handler id is `"kathikon-default-logger"`. It logs every event that `events/0`
+  returns, which is every event in the tables above.
 
   A log line has the form
   `[kathikon] kathikon.job.completed queue=default job=<id> <measurements> <metadata>`.

@@ -169,9 +169,11 @@ Cancel a job that has not started:
 ```
 Kathikon.Supervisor
 ├── Registry
-├── Kathikon.Queue (DynamicSupervisor)
-│   └── Kathikon.Dispatcher (one per queue)
 ├── Kathikon.QueueControl
+├── Kathikon.Queue.Supervisor (rest_for_one)
+│   ├── Kathikon.Queue (DynamicSupervisor)
+│   │   └── Kathikon.Dispatcher (one per queue)
+│   └── Kathikon.Queue.Starter
 ├── Kathikon.Scheduler.Promoter
 ├── Kathikon.Pruner
 └── Kathikon.Scheduler.BuiltIn.Tick (cron)

@@ -14,7 +14,7 @@
 
 A spec is `{worker, args}`, `{worker, args, opts}`, or a map with `:worker` and `:args`. Options match `Kathikon.insert/3` (`:queue`, `:priority`, `:max_attempts`, `:id`).
 
-Each distinct queue is started once for the whole call. Jobs are persisted in chunks (default 500, override with `chunk_size:` or `config :kathikon, insert_many_chunk_size: 500`). One storage transaction covers one chunk, so a very large enqueue does not hold one transaction open.
+Each distinct queue is started once for the whole call. Jobs are persisted in chunks (default 500, override with `chunk_size:` or `config :kathikon, insert_many_chunk_size: 500`). One storage transaction covers one chunk, so a large enqueue does not hold one transaction open.
 
 The result is partial success:
 

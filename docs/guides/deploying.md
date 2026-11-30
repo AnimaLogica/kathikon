@@ -57,7 +57,7 @@ Use this section when the app runs with `storage_backend: Kathikon.Storage.Ecto`
 
 ### 1. Provide a supported database
 
-Kathikon keeps its tables (`kathikon_jobs`, `kathikon_history`, `kathikon_batches` and `kathikon_schedules`, plus `kathikon_locks` on MySQL) in your app's database. Use the same database and backup plan as the rest of your data. Managed services work.
+Kathikon keeps its tables (`kathikon_jobs`, `kathikon_history`, `kathikon_batches`, `kathikon_schedules` and `kathikon_meta`, plus `kathikon_locks` on MySQL) in your app's database. Use the same database and backup plan as the rest of your data. Managed services work.
 
 | Database | Requirement |
 |----------|-------------|
@@ -77,7 +77,7 @@ Each node must start `MyApp.Repo` before `Kathikon`, and must set `autostart: fa
 
 ### 4. Run the migration before the new release starts
 
-Generate the migration in your app and run it with the release's migrate task, before the new code serves traffic. The migration only creates the Kathikon tables (four, and a fifth on MySQL). Its `down/0` drops them with every job, history row, batch and schedule in them. Do not run it as a rollback step unless you mean to lose the queue.
+Generate the migration in your app and run it with the release's migrate task, before the new code serves traffic. The migration only creates the Kathikon tables (five, and a sixth on MySQL) and records the schema version. Kathikon refuses to start against tables older than the version it needs, so a release that needs a new version cannot start before its migration has run. Its `down/0` drops them with every job, history row, batch and schedule in them. Do not run it as a rollback step unless you mean to lose the queue.
 
 ### 5. Let several nodes share the queue
 
@@ -88,6 +88,8 @@ Three rules still apply:
 - **Ship the same worker code to every node.** A job runs on whichever node claims it, so every node that polls a queue needs the worker module. A release does this by default.
 - **Pause and resume are per node.** `Kathikon.pause_queue/1` stops the dispatcher on the node you call it on. To drain a queue across the cluster, pause it on each node.
 - **Configure the queues each node should run.** A node runs a dispatcher for each queue in its `:queues` config, and for any queue it inserts into.
+
+Cron needs no extra setup. Every node runs the cron tick, and each run of a schedule fires once across the cluster: the tick locks the schedule row, inserts the job and records the run in one transaction (see [Cron on several nodes](scheduling.md#cron-on-several-nodes)).
 
 ### 6. Keep scripts from running jobs
 
@@ -101,7 +103,18 @@ A job that a node had claimed and was running when the node died stays `running`
 
 ### 8. Prune the same way
 
-`retention_period` applies to both backends. The pruner deletes completed, cancelled and discarded jobs past it, and keeps `:failed` and `:dead` jobs. On Ecto, the uniqueness fingerprint is a column of the job row, so deleting a job frees its fingerprint. For the `:failed` and `:dead` jobs it keeps, the pruner sets the fingerprint to `NULL` once the job gave up more than `retention_period` ago, so an old failure stops blocking a matching insert. The job row stays. The `unique_cleared` count in the `[:kathikon, :pruner, :tick]` event reports how many fingerprints were cleared, as on Mnesia.
+`retention_period` applies to both backends. The pruner deletes completed, cancelled and discarded jobs past it, and keeps `:failed` and `:dead` jobs. Every node runs a pruner. Each deletes in batches of `prune_batch_size` (500 by default) with `FOR UPDATE SKIP LOCKED`, so pruners on several nodes split the work instead of waiting on each other, and a large backlog is worked off over several ticks, at most 5 seconds of deleting per tick. On Ecto, the uniqueness fingerprint is a column of the job row, so deleting a job frees its fingerprint. For the `:failed` and `:dead` jobs it keeps, the pruner sets the fingerprint to `NULL` once the job gave up more than `retention_period` ago, so an old failure stops blocking a matching insert. The job row stays. The `unique_cleared` count in the `[:kathikon, :pruner, :tick]` event reports how many fingerprints were cleared, as on Mnesia.
+
+### 9. Ride out database outages
+
+A failover, a short network loss or an exhausted pool makes repo calls fail for a while. Kathikon keeps running through it:
+
+- Each dispatcher, the promoter, the pruner and the cron tick catch the error, log a warning, emit `[:kathikon, :storage, :error]`, and try again later. The wait doubles after each failure in a row, up to 30 seconds (or the process's own interval when that is longer, as for the pruner), and goes back to the configured interval after the first success. Attach a handler to that event to alert on outages.
+- A job that finishes during the outage keeps its result in the dispatcher, which writes it once the database answers, with the same backoff. Its completion events fire after the write. Results held this way are lost if the node stops before the database comes back, and those jobs stay `running`, as after a node crash. If a write reached the database but its reply was lost, the retry finds the job already finished and does nothing.
+- If the database is unreachable when Kathikon starts, it starts anyway, with every process backing off, and runs the storage setup again in the background until it succeeds. An error that a retry cannot fix (missing tables, an unsupported database version, a repo that is not started) still fails at startup, and if the background setup finds one later, it stops Kathikon so your supervisor sees it.
+- Only connection errors, database driver errors and pool timeouts are handled this way. Any other exception still crashes the process, and its supervisor restarts it.
+
+While the database is down, `Kathikon.insert/3` returns or raises the repo's error to the caller, as any other repo call would.
 
 ### Checks before going live
 
@@ -111,7 +124,7 @@ A job that a node had claimed and was running when the node died stays `running`
 
 ## Related
 
-- [Ecto backend](ecto-backend.md) — installing, configuring and testing the Ecto backend
-- [Configuration](configuration.md) — `mnesia_copies`, `retention_period`
+- [Ecto backend](ecto-backend.md) - installing, configuring and testing the Ecto backend
+- [Configuration](configuration.md) - `mnesia_copies`, `retention_period`
 - [Storage and embedding](storage-and-embedding.md)
 - [Telemetry and observability](telemetry-and-observability.md)

@@ -6,9 +6,9 @@ Kathikon keeps jobs in Mnesia by default, through `Kathikon.Storage` and `Kathik
 
 When Kathikon is a dependency, `Kathikon.Application` starts it on boot. It:
 
-1. Calls `Kathikon.Storage.setup/0`. For Mnesia this creates the schema and tables. For Ecto it checks that the repo is running and the tables exist.
-2. Starts the registry, the queue supervisor, the queue pause control, the scheduler promoter and tick, and the pruner.
-3. Calls `Kathikon.Queue.start_configured/0` to start a dispatcher for each configured queue.
+1. Calls `Kathikon.Storage.setup/0`. For Mnesia this creates the schema and tables. For Ecto it checks that the repo is running and the tables exist. If the database cannot be reached, Kathikon starts anyway and runs the setup again in the background (see [Ride out database outages](deploying.md#9-ride-out-database-outages)).
+2. Starts the registry, the queue pause control, the queue supervisor, the scheduler promoter and tick, and the pruner.
+3. Starts a dispatcher for each configured queue, with `Kathikon.Queue.start_configured/0`. This runs again whenever the queue supervisor restarts.
 
 A standard Phoenix or Mix release needs no manual Mnesia setup.
 
@@ -96,7 +96,7 @@ Two backends ship: `Kathikon.Storage.Mnesia` (default) and `Kathikon.Storage.Ect
 | `:kathikon_schedules` | Built-in cron schedule registrations |
 | `:kathikon_unique` | Uniqueness fingerprint to job id (a bag) |
 
-The Ecto backend uses `kathikon_jobs`, `kathikon_history`, `kathikon_batches` and `kathikon_schedules` tables that your migration creates. See the [Ecto backend guide](ecto-backend.md).
+The Ecto backend uses `kathikon_jobs`, `kathikon_history`, `kathikon_batches`, `kathikon_schedules` and `kathikon_meta` tables that your migration creates. See the [Ecto backend guide](ecto-backend.md).
 
 Queue configuration lives in `config :kathikon, queues:` (`Kathikon.Config`), not in storage.
 

@@ -60,9 +60,10 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
       * `:insert_many_chunk_size` - default chunk size for `insert_jobs/2` (500).
 
     `setup/0` does not create tables. It checks that the repo is running, that its
-    adapter is supported and that `kathikon_jobs` exists. It raises `ArgumentError` when
-    the repo is not running, and raises with the migration to run when the tables are
-    missing.
+    adapter is supported, that `kathikon_jobs` exists and that the schema version in
+    `kathikon_meta` is at least `Kathikon.Storage.Ecto.Migration.current_version/0`. It
+    raises `ArgumentError` when the repo is not running, and raises with the migration
+    to run when the tables are missing or older than the code needs.
     Create the tables with `Kathikon.Storage.Ecto.Migration`. See
     `docs/guides/ecto-backend.md` for the full setup.
 
@@ -73,7 +74,8 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
     | `kathikon_jobs` | `id`, `queue`, `worker`, `state`, `priority`, `available_at`, `scheduled_at`, `inserted_at`, `finished_at`, `batch_id`, `parent_job_id`, `unique_fingerprint`, `payload` | one row per job |
     | `kathikon_history` | `id`, `seq`, `job_id`, `inserted_at`, `payload` | one row per history event |
     | `kathikon_batches` | `batch_id`, `parent_job_id`, `status`, `payload` | one row per batch |
-    | `kathikon_schedules` | `id`, `payload` | one row per recurring schedule |
+    | `kathikon_schedules` | `id`, `last_fired_at`, `payload` | one row per recurring schedule |
+    | `kathikon_meta` | `name`, `value` | the schema version, in the row `version` |
     | `kathikon_locks` | `id` | MySQL only: 256 rows that serialize unique inserts |
 
     Atoms (`queue`, `state`, `status`) and modules (`worker`) are stored as text. The
@@ -139,6 +141,37 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
     chunk that has any unique job is written job by job, so that each fingerprint is
     checked under its lock. History events are written in statements of at most 2,000
     rows.
+
+    ## Jobs this node cannot read
+
+    A payload is decoded with `:erlang.binary_to_term/2` and the `:safe` option, which
+    refuses to create atoms. A job whose payload names an atom this node does not have
+    cannot be decoded here. That happens when nodes run different releases: during a
+    rolling deploy that adds a worker, the old nodes lack the new module's atom, and
+    after one that removes a worker, the new nodes lack the old one. It also happens
+    when a script enqueues args with atoms the worker nodes never mention.
+
+    Such a job is often one another node can run, so it is not discarded:
+
+      * A claim leaves it out and it stays `:available`, for a node that can decode it.
+        This node remembers its id for 10 minutes (at most 1,000 ids), so later claims
+        leave it out without reading it, and jobs behind it in the queue are claimed.
+        The first time, a warning is logged and `[:kathikon, :job, :undecodable]` is
+        emitted with `action: :skipped`.
+      * With `config :kathikon, undecodable: :cancel`, the claim cancels it instead
+        (history reason `:undecodable`, `action: :cancelled`). Use it only when every
+        node that polls a queue always runs the same code.
+      * Listings (`list_jobs/1`, `list_jobs_page/1`, `all/0`) and `prunable_jobs/1`
+        return a stub built from the columns: `id`, `queue`, `state`, `priority` and the
+        timestamps, `worker` as the module name string, `args: %{}` and
+        `error: :undecodable`. `fetch/1` returns `{:error, :undecodable}`.
+      * `cancel_job/3` and `discard_job/3` work on it by its columns, and the promoter
+        promotes it by its columns. A unique insert still counts it as a conflict.
+      * The `state` column is authoritative: after such a change the payload keeps the
+        old state, and a node that can decode the job reads the state from the column.
+
+    Keep args to strings, numbers, lists and maps with string keys, and remove a
+    worker module only after its queued jobs have run.
 
     ## Limitations
 
@@ -210,6 +243,10 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
 
     alias Kathikon.{Config, History, Job, Job.StateMachine, Unique}
     alias Kathikon.Storage.Ecto.{BatchRecord, Dialect, HistoryRecord, JobRecord, ScheduleRecord}
+    alias Kathikon.Storage.Ecto.Migration
+    alias Kathikon.Storage.Undecodable
+
+    require Logger
 
     @dialyzer {:no_return, abort: 1}
 
@@ -227,6 +264,7 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
       ensure_started!(repo)
       dialect = Dialect.for_repo(repo)
       ensure_tables!(repo, dialect)
+      ensure_schema_version!(repo)
 
       case dialect.check_version(repo) do
         :ok -> :ok
@@ -285,6 +323,28 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
       end
     end
 
+    # A schema older than the code fails here, at boot, instead of in a query
+    # later. A newer schema is accepted, so a node of the previous release keeps
+    # running while a rolling deploy migrates ahead of it.
+    defp ensure_schema_version!(repo) do
+      current = Migration.current_version()
+
+      case Migration.migrated_version(repo) do
+        version when version >= current ->
+          :ok
+
+        0 ->
+          raise "The Kathikon schema version is not recorded: the kathikon_meta table " <>
+                  "is missing or empty. Add a migration that calls " <>
+                  "Kathikon.Storage.Ecto.Migration.up/0 and run it."
+
+        version ->
+          raise "The Kathikon tables are at schema version #{version}, and this release " <>
+                  "needs version #{current}. Add a migration that calls " <>
+                  "Kathikon.Storage.Ecto.Migration.up(version: #{current}) and run it."
+      end
+    end
+
     # -- insert / update / fetch -----------------------------------------------
 
     @impl true
@@ -338,11 +398,14 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
 
     @impl true
     def get_job(id) do
-      case read_job(id) do
+      case read_row(id, []) do
         nil -> {:error, :not_found}
-        job -> {:ok, job}
+        row -> fetched(decode_or_stub(row))
       end
     end
+
+    defp fetched(%Job{} = job), do: {:ok, job}
+    defp fetched({:undecodable, _stub, _error}), do: {:error, :undecodable}
 
     # -- uniqueness ------------------------------------------------------------
 
@@ -427,11 +490,13 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
       from(j in JobRecord,
         where: j.unique_fingerprint == ^unique.fingerprint and j.state in ^states,
         order_by: [asc: j.inserted_at],
-        select: {j.id, j.payload}
+        select:
+          {j.id, j.payload, j.queue, j.worker, j.state, j.priority, j.inserted_at, j.scheduled_at,
+           j.available_at}
       )
       |> within_unique_window(unique, now)
       |> repo().all()
-      |> Enum.map(&decode_row/1)
+      |> Enum.map(&job_or_stub/1)
       |> Enum.find_value(:none, fn existing ->
         if Unique.conflict?(existing, unique, now), do: {:conflict, existing}, else: false
       end)
@@ -507,6 +572,7 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
 
     defp claimable_jobs(queue, limit, now) do
       queue_name = to_string(queue)
+      skip_ids = Undecodable.skip_ids(queue_name)
       now = usec(now)
       groups = dialect().claim_state_groups(@claimable_states)
 
@@ -516,12 +582,15 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
             where: j.queue == ^queue_name and j.state in ^states and j.available_at <= ^now,
             order_by: [desc: j.priority, asc: j.available_at, asc: j.inserted_at],
             limit: ^limit,
-            select: {j.id, j.payload}
+            select:
+              {j.id, j.payload, j.queue, j.worker, j.state, j.priority, j.inserted_at,
+               j.scheduled_at, j.available_at}
           )
+          |> skip_undecodable(skip_ids)
           |> with_index_hint(:claim)
           |> with_lock(dialect().claim_lock())
           |> repo().all()
-          |> Enum.map(&decode_row/1)
+          |> Enum.flat_map(&claimable_row(&1, now))
         end)
 
       # One group is already in claim order. With several, merge them and keep the best.
@@ -529,6 +598,52 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
         [_single] -> jobs
         _several -> jobs |> Enum.sort_by(&claim_order/1) |> Enum.take(limit)
       end
+    end
+
+    defp skip_undecodable(query, []), do: query
+    defp skip_undecodable(query, ids), do: where(query, [j], j.id not in ^ids)
+
+    # A row this node cannot decode is left out of the claim. By default it stays
+    # available for a node that can decode it; with `undecodable: :cancel` it is
+    # cancelled here. See "Jobs this node cannot read" in the moduledoc.
+    defp claimable_row(row, now) do
+      case decode_or_stub(row) do
+        %Job{} = job ->
+          [job]
+
+        {:undecodable, stub, error} ->
+          handle_undecodable(stub, error, now)
+          []
+      end
+    end
+
+    defp handle_undecodable(stub, error, now) do
+      queue = to_string(stub.queue)
+
+      case Config.undecodable() do
+        :cancel ->
+          _ = cancel_undecodable!(stub, now)
+          report_undecodable(stub, error, :cancelled)
+
+        :skip ->
+          if Undecodable.remember(stub.id, queue), do: report_undecodable(stub, error, :skipped)
+      end
+    end
+
+    defp report_undecodable(stub, error, action) do
+      Logger.warning(
+        "[kathikon] job #{stub.id} (worker #{stub.worker}, queue #{stub.queue}) cannot be " <>
+          "decoded on this node and was #{action}: #{Exception.message(error)}"
+      )
+
+      Kathikon.Telemetry.event([:job, :undecodable], %{count: 1}, %{
+        job_id: stub.id,
+        queue: stub.queue,
+        worker: stub.worker,
+        state: stub.state,
+        action: action,
+        node: node()
+      })
     end
 
     defp with_index_hint(query, name) do
@@ -736,9 +851,21 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
       now = DateTime.utc_now()
 
       tx(fn ->
-        job_id
-        |> fetch_job!()
-        |> discard_job_record(job_id, reason, metadata, now)
+        case fetch_job_or_stub!(job_id) do
+          {:undecodable, stub, _error} ->
+            :ok = validate_discard_transition!(stub.state)
+
+            transition_columns!(
+              stub,
+              :discarded,
+              :discarded,
+              Map.put(metadata, :reason, reason),
+              now
+            )
+
+          job ->
+            discard_job_record(job, job_id, reason, metadata, now)
+        end
       end)
     end
 
@@ -747,29 +874,44 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
       now = DateTime.utc_now()
 
       tx(fn ->
-        job = fetch_job!(job_id)
+        job_or_stub = fetch_job_or_stub!(job_id)
+        job = undecoded_job(job_or_stub)
 
         if job.state in [:completed, :cancelled, :discarded, :dead],
           do: abort({:invalid_state, job.state})
 
         if job.state == :running, do: abort(:running)
 
-        :ok = transition!(job.state, :cancelled)
-
-        cancelled =
-          job
-          |> Map.merge(%{state: :cancelled, cancelled_at: now})
-          |> Job.normalize()
-
-        commit_job_with_history!(
-          cancelled,
-          job_id,
-          :cancelled,
-          job.state,
-          :cancelled,
-          Map.put(metadata, :reason, reason)
-        )
+        if match?({:undecodable, _, _}, job_or_stub) do
+          transition_columns!(
+            job,
+            :cancelled,
+            :cancelled,
+            Map.put(metadata, :reason, reason),
+            now
+          )
+        else
+          cancel_job_record(job, job_id, reason, metadata, now)
+        end
       end)
+    end
+
+    defp cancel_job_record(job, job_id, reason, metadata, now) do
+      :ok = transition!(job.state, :cancelled)
+
+      cancelled =
+        job
+        |> Map.merge(%{state: :cancelled, cancelled_at: now})
+        |> Job.normalize()
+
+      commit_job_with_history!(
+        cancelled,
+        job_id,
+        :cancelled,
+        job.state,
+        :cancelled,
+        Map.put(metadata, :reason, reason)
+      )
     end
 
     @impl true
@@ -809,11 +951,16 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
     @impl true
     def list_jobs(opts \\ []) do
       jobs =
-        from(j in JobRecord, order_by: [asc: j.inserted_at, asc: j.id], select: {j.id, j.payload})
+        from(j in JobRecord,
+          order_by: [asc: j.inserted_at, asc: j.id],
+          select:
+            {j.id, j.payload, j.queue, j.worker, j.state, j.priority, j.inserted_at,
+             j.scheduled_at, j.available_at}
+        )
         |> filter_queue(Keyword.get(opts, :queue))
         |> filter_states(single_state(Keyword.get(opts, :state)))
         |> repo().all()
-        |> Enum.map(&decode_row/1)
+        |> Enum.map(&job_or_stub/1)
 
       {:ok, jobs}
     end
@@ -836,9 +983,13 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
         |> page_order(order)
         |> limit(^limit)
         |> offset(^offset)
-        |> select([j], {j.id, j.payload})
+        |> select(
+          [j],
+          {j.id, j.payload, j.queue, j.worker, j.state, j.priority, j.inserted_at, j.scheduled_at,
+           j.available_at}
+        )
         |> repo().all()
-        |> Enum.map(&decode_row/1)
+        |> Enum.map(&job_or_stub/1)
 
       {:ok, %{jobs: jobs, total: total}}
     end
@@ -870,9 +1021,14 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
 
     @impl true
     def all do
-      from(j in JobRecord, order_by: [asc: j.inserted_at, asc: j.id], select: {j.id, j.payload})
+      from(j in JobRecord,
+        order_by: [asc: j.inserted_at, asc: j.id],
+        select:
+          {j.id, j.payload, j.queue, j.worker, j.state, j.priority, j.inserted_at, j.scheduled_at,
+           j.available_at}
+      )
       |> repo().all()
-      |> Enum.map(&decode_row/1)
+      |> Enum.map(&job_or_stub/1)
     end
 
     # -- history ---------------------------------------------------------------
@@ -923,12 +1079,20 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
         where: j.state == "scheduled" and j.scheduled_at <= ^now,
         order_by: [asc: j.scheduled_at],
         limit: ^@promote_limit,
-        select: {j.id, j.payload}
+        select:
+          {j.id, j.payload, j.queue, j.worker, j.state, j.priority, j.inserted_at, j.scheduled_at,
+           j.available_at}
       )
       |> with_index_hint(:scheduled)
       |> with_lock(dialect().claim_lock())
       |> repo().all()
-      |> Enum.map(&decode_row/1)
+      |> Enum.map(&decode_or_stub/1)
+    end
+
+    # A job this node cannot decode is promoted by its columns, so it does not
+    # block promotion of the others.
+    defp promote_job!({:undecodable, stub, _error}, now) do
+      transition_columns!(stub, :available, :scheduled, %{}, now)
     end
 
     defp promote_job!(job, now) do
@@ -943,10 +1107,52 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
 
       from(j in JobRecord,
         where: j.state in ^@prunable_states and j.finished_at <= ^cutoff,
-        select: {j.id, j.payload}
+        select:
+          {j.id, j.payload, j.queue, j.worker, j.state, j.priority, j.inserted_at, j.scheduled_at,
+           j.available_at}
       )
       |> repo().all()
-      |> Enum.map(&decode_row/1)
+      |> Enum.map(&job_or_stub/1)
+    end
+
+    # Two statements in one transaction on every database: select the batch
+    # (skipping rows another node's pruner holds, where the database has row
+    # locks), then delete its history and its rows. The state and queue come from
+    # the columns, so no payload is decoded.
+    @impl true
+    def prune(cutoff, limit) when is_integer(limit) and limit > 0 do
+      cutoff = usec(cutoff)
+
+      {:ok, rows} =
+        tx(fn ->
+          rows =
+            from(j in JobRecord,
+              where: j.state in ^@prunable_states and j.finished_at <= ^cutoff,
+              order_by: [asc: j.finished_at],
+              limit: ^limit,
+              select: {j.id, j.queue, j.state}
+            )
+            |> with_lock(dialect().claim_lock())
+            |> repo().all()
+
+          delete_rows(Enum.map(rows, &elem(&1, 0)))
+          rows
+        end)
+
+      pruned =
+        Enum.map(rows, fn {id, queue, state} ->
+          %{id: id, queue: existing_atom(queue), state: String.to_existing_atom(state)}
+        end)
+
+      {length(pruned), pruned}
+    end
+
+    defp delete_rows([]), do: :ok
+
+    defp delete_rows(ids) do
+      repo().delete_all(from(h in HistoryRecord, where: h.job_id in ^ids))
+      repo().delete_all(from(j in JobRecord, where: j.id in ^ids))
+      :ok
     end
 
     @impl true
@@ -1459,11 +1665,50 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
 
     @impl true
     def write_schedule(schedule) do
-      row = %{id: schedule.id, payload: :erlang.term_to_binary(schedule)}
+      row = %{
+        id: schedule.id,
+        last_fired_at: usec(Map.get(schedule, :last_fired_at)),
+        payload: :erlang.term_to_binary(schedule)
+      }
 
-      repo().insert_all(ScheduleRecord, [row], dialect().upsert_opts([:payload], :id))
+      repo().insert_all(
+        ScheduleRecord,
+        [row],
+        dialect().upsert_opts([:last_fired_at, :payload], :id)
+      )
 
       {:ok, schedule}
+    end
+
+    # The row lock makes a second caller wait until the first commits, so it
+    # reads the schedule the first one wrote. SQLite has no row locks; its
+    # transactions start with `BEGIN IMMEDIATE`, which serializes writers.
+    @impl true
+    def lock_schedule(id, fun) when is_function(fun, 1) do
+      tx(fn ->
+        query =
+          from(s in ScheduleRecord, where: s.id == ^id, select: s.payload)
+          |> with_lock(dialect().row_lock())
+
+        case repo().one(query) do
+          nil -> abort(:not_found)
+          payload -> apply_schedule_fun(fun, decode_term(payload))
+        end
+      end)
+    end
+
+    defp apply_schedule_fun(fun, schedule) do
+      case fun.(schedule) do
+        {:write, updated, result} ->
+          {:ok, _} = write_schedule(updated)
+          result
+
+        {:ok, result} ->
+          result
+
+        {:error, reason} ->
+          abort(reason)
+      end
     end
 
     @impl true
@@ -1489,25 +1734,131 @@ if Code.ensure_loaded?(Ecto.Adapters.SQL) do
 
     # -- rows ------------------------------------------------------------------
 
-    defp read_job(id, opts \\ []) do
-      query = from(j in JobRecord, where: j.id == ^id, select: {j.id, j.payload})
+    defp read_job(id, opts) do
+      case read_row(id, opts) do
+        nil -> nil
+        row -> decode_row(row)
+      end
+    end
+
+    defp read_row(id, opts) do
+      query =
+        from(j in JobRecord,
+          where: j.id == ^id,
+          select:
+            {j.id, j.payload, j.queue, j.worker, j.state, j.priority, j.inserted_at,
+             j.scheduled_at, j.available_at}
+        )
 
       query =
         if Keyword.get(opts, :lock, false),
           do: with_lock(query, dialect().row_lock()),
           else: query
 
-      case repo().one(query) do
-        nil -> nil
-        row -> decode_row(row)
-      end
+      repo().one(query)
     end
 
     defp fetch_job!(id), do: read_job(id, lock: true) || abort(:not_found)
 
-    defp decode_row({id, payload}) do
+    defp fetch_job_or_stub!(id) do
+      case read_row(id, lock: true) do
+        nil -> abort(:not_found)
+        row -> decode_or_stub(row)
+      end
+    end
+
+    defp undecoded_job({:undecodable, stub, _error}), do: stub
+    defp undecoded_job(%Job{} = job), do: job
+
+    # Decodes a selected row. Raises `ArgumentError` when the payload holds an
+    # atom this node does not have; the transitions that need the full job use
+    # this, and only a node that could decode a job ever claimed it.
+    defp decode_row(row) do
+      case decode_or_stub(row) do
+        %Job{} = job -> job
+        {:undecodable, _stub, error} -> raise error
+      end
+    end
+
+    # Decodes a selected row, or returns `{:undecodable, stub, error}` when the
+    # payload holds an atom this node does not have (`binary_to_term/2` with
+    # `:safe` refuses to create atoms). The `state` column wins over the payload,
+    # because a job this node could not decode can have changed state by its
+    # columns alone.
+    defp decode_or_stub(
+           {id, payload, _queue, _worker, state, _priority, _ins, _sch, _avail} = row
+         ) do
       job = Job.decode_payload(payload)
-      %{job | id: id}
+      %{job | id: id, state: String.to_existing_atom(state)}
+    rescue
+      error in ArgumentError -> {:undecodable, stub(row), error}
+    end
+
+    defp job_or_stub(row), do: undecoded_job(decode_or_stub(row))
+
+    # A job built from the columns alone. `worker` is the module name as a
+    # string, because the module, and so its atom, may not exist on this node;
+    # `args` is empty and `error` is `:undecodable`.
+    defp stub(
+           {id, _payload, queue, worker, state, priority, inserted_at, scheduled_at, available_at}
+         ) do
+      %Job{
+        id: id,
+        queue: existing_atom(queue),
+        worker: worker,
+        args: %{},
+        state: String.to_existing_atom(state),
+        priority: priority,
+        inserted_at: inserted_at,
+        scheduled_at: scheduled_at,
+        available_at: available_at,
+        error: :undecodable
+      }
+    end
+
+    defp existing_atom(name) do
+      String.to_existing_atom(name)
+    rescue
+      ArgumentError -> name
+    end
+
+    # A claimable job is `:available` or `:retryable`. A retryable job reaches
+    # `:cancelled` only through `:claimed`, so both steps are checked.
+    defp cancel_undecodable!(%Job{state: :retryable} = stub, now) do
+      :ok = transition!(:retryable, :claimed)
+
+      write_columns!(
+        %{stub | state: :claimed},
+        :cancelled,
+        :cancelled,
+        %{reason: :undecodable},
+        now
+      )
+    end
+
+    defp cancel_undecodable!(stub, now) do
+      transition_columns!(stub, :cancelled, :cancelled, %{reason: :undecodable}, now)
+    end
+
+    # Moves a job this node cannot decode by its columns only, with a history
+    # event; the payload is left as it is (see `decode_or_stub/1`).
+    defp transition_columns!(stub, to, event, metadata, now) do
+      :ok = transition!(stub.state, to)
+      write_columns!(stub, to, event, metadata, now)
+    end
+
+    defp write_columns!(stub, to, event, metadata, now) do
+      now = usec(now)
+
+      changes =
+        case to do
+          :available -> [state: "available", available_at: now]
+          other -> [state: Atom.to_string(other), finished_at: now]
+        end
+
+      {1, _} = repo().update_all(from(j in JobRecord, where: j.id == ^stub.id), set: changes)
+      _ = write_history_event(stub.id, event, stub.state, to, metadata)
+      %{stub | state: to}
     end
 
     defp decode_term(binary), do: :erlang.binary_to_term(binary, [:safe])

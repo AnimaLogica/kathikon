@@ -23,6 +23,7 @@ defmodule Kathikon.Doctests.CoreTest do
   doctest Kathikon.Job
   doctest Kathikon.Job.StateMachine
   doctest Kathikon.Telemetry
+  doctest Kathikon.Unique
   doctest Kathikon.Config
   doctest Kathikon.Lifeline
 end

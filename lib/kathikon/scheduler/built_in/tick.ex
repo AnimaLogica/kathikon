@@ -25,6 +25,10 @@ defmodule Kathikon.Scheduler.BuiltIn.Tick do
   with the measurement `%{fired: count}` and empty metadata. Ticks that fire
   nothing emit no event.
 
+  When storage cannot be reached, the tick logs a warning, emits
+  `[:kathikon, :storage, :error]` and waits twice as long before the next tick,
+  up to 30 seconds, until a tick succeeds.
+
   Keep `scheduler_interval` well below 60_000, or matching minutes are skipped.
   A minute that no tick lands in, for example during downtime, is not
   made up later.
@@ -40,7 +44,7 @@ defmodule Kathikon.Scheduler.BuiltIn.Tick do
 
   use GenServer
 
-  alias Kathikon.{Config, Scheduler.BuiltIn, Telemetry}
+  alias Kathikon.{Config, Scheduler.BuiltIn, StorageGuard, Telemetry}
 
   @tick :tick
 
@@ -55,18 +59,27 @@ defmodule Kathikon.Scheduler.BuiltIn.Tick do
   def init(opts) do
     interval = Keyword.get(opts, :interval, Config.scheduler_interval())
     schedule_tick(interval)
-    {:ok, %{interval: interval}}
+    {:ok, %{interval: interval, failures: 0}}
   end
 
   @impl true
   def handle_info(@tick, state) do
-    fired = BuiltIn.fire_due_schedules(DateTime.utc_now())
+    now = DateTime.utc_now()
 
-    if fired > 0 do
-      Telemetry.event([:scheduler, :cron_tick], %{fired: fired}, %{})
-    end
+    state =
+      case StorageGuard.run(:cron_tick, fn -> BuiltIn.fire_due_schedules(now) end) do
+        {:error, {:storage_unavailable, _}} ->
+          %{state | failures: state.failures + 1}
 
-    schedule_tick(state.interval)
+        fired ->
+          if fired > 0 do
+            Telemetry.event([:scheduler, :cron_tick], %{fired: fired}, %{})
+          end
+
+          %{state | failures: 0}
+      end
+
+    schedule_tick(StorageGuard.next_interval(state.interval, state.failures))
     {:noreply, state}
   end
 

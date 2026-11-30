@@ -23,6 +23,7 @@ Most job events carry the same metadata: `:queue`, `:job_id`, `:worker`, `:state
 | `[:kathikon, :job, :discard]` | `perform/1` returned `{:discard, reason}` | `%{duration: d}` |
 | `[:kathikon, :job, :cancel]` | `Kathikon.cancel/2` cancelled a job | `%{}` |
 | `[:kathikon, :job, :prune]` | The pruner deleted a terminal job | `%{}` |
+| `[:kathikon, :job, :undecodable]` | A claim on the Ecto backend found a job this node cannot decode, see [Args and rolling deploys](ecto-backend.md#args-and-rolling-deploys). Once per job per node. Metadata: `:job_id`, `:queue`, `:worker` (a string), `:state`, `:node` and `:action` (`:skipped` or `:cancelled`) | `%{count: 1}` |
 
 `:duration` is in native time units. Convert it with `System.convert_time_unit(duration, :native, :millisecond)`.
 
@@ -44,6 +45,7 @@ The `:coalesced` event adds `:submitted_queue`, the queue of the rejected insert
 | `[:kathikon, :scheduler, :fired]` | A one-time or cron schedule inserted a job | `%{count: 1}` | `:worker`, `:job_id`, and `:queue` or `:schedule_id` |
 | `[:kathikon, :pruner, :tick]` | The pruner deleted at least one job | `%{pruned: n}` | `%{}` |
 | `[:kathikon, :dispatcher, :poll]` | A dispatcher claimed a job on a poll | `%{count: 1}` | `:queue`, `:job_id` |
+| `[:kathikon, :storage, :error]` | A dispatcher, the promoter, the pruner or the cron tick could not reach storage. The process waits longer before its next attempt, see [Ride out database outages](deploying.md#9-ride-out-database-outages) | `%{count: 1}` | `:operation` (`:claim`, `:job_result`, `:batch_child_finished`, `:promote`, `:prune` or `:cron_tick`), `:error` (the exception, or `{:exit, reason}`), `:node` |
 
 ## Default logger
 
@@ -52,7 +54,7 @@ The `:coalesced` event adds `:submitted_queue`, the queue of the rejected insert
 Kathikon.Telemetry.attach_default_logger()
 ```
 
-It logs most events at the `:info` level, for development and debugging:
+It logs every event of `Kathikon.Telemetry.events/0` at the `:info` level, for development and debugging:
 
 ```
 [kathikon] kathikon.job.stop queue=default job=abc... %{duration: 45000} %{result: :ok, ...}

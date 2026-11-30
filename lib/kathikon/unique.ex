@@ -21,9 +21,29 @@ defmodule Kathikon.Unique do
 
   ## Examples
 
-      Kathikon.insert(MyApp.MediaWorker, args,
-        unique: [period: 5, criteria: &Kathikon.Unique.default_criteria/1]
-      )
+  A worker that is unique per user, whatever else is in the args. An insert-level
+  `unique:` that names `default_criteria/1` goes back to hashing the queue and all the
+  args, so the same two inserts no longer coalesce:
+
+      iex> {:ok, first} = Kathikon.insert(MyApp.AvatarWorker, %{"user_id" => 1, "size" => 64})
+      iex> {:ok, same_user} = Kathikon.insert(MyApp.AvatarWorker, %{"user_id" => 1, "size" => 128})
+      iex> same_user.id == first.id
+      true
+      iex> criteria = &Kathikon.Unique.default_criteria/1
+      iex> {:ok, other_args} =
+      ...>   Kathikon.insert(MyApp.AvatarWorker, %{"user_id" => 1, "size" => 256},
+      ...>     unique: [period: 5, criteria: criteria]
+      ...>   )
+      iex> other_args.id == first.id
+      false
+
+  A storage backend author gets a fingerprint from `prepare/2`:
+
+      iex> job = Kathikon.Job.build(MyApp.AvatarWorker, %{"user_id" => 1}, [])
+      iex> unique = Kathikon.Unique.normalize!(period: 60)
+      iex> {:ok, prepared} = Kathikon.Unique.prepare(job, unique)
+      iex> {String.length(prepared.fingerprint), prepared.period, prepared.on_conflict}
+      {64, 60, :coalesce}
   """
 
   alias Kathikon.Job
@@ -54,7 +74,31 @@ defmodule Kathikon.Unique do
   @typedoc "Seconds a matching job blocks a duplicate, or `:infinity`."
   @type period :: pos_integer() | :infinity
 
-  @typedoc "Resolved uniqueness options, before the fingerprint is computed."
+  @typedoc """
+  Resolved uniqueness options, before the fingerprint is computed.
+
+  Every key is present. `Kathikon.insert/3` builds this map from the `unique:` options
+  of the worker and of the insert.
+
+    * `period` - see `t:period/0`
+    * `criteria` - see `t:criteria/0`
+    * `timestamp` - see `t:timestamp/0`
+    * `states` - the job states that count as a conflict. `:successful` expands to
+      `:scheduled`, `:available`, `:claimed`, `:running`, `:retryable`,
+      `:waiting_for_children` and `:completed`
+    * `on_conflict` - `:coalesce` returns the existing job, `:error` returns
+      `{:error, :unique}`
+
+  Example:
+
+      %{
+        period: 60,
+        criteria: {Kathikon.Unique, :default_criteria},
+        timestamp: :inserted_at,
+        states: [:available, :running],
+        on_conflict: :coalesce
+      }
+  """
   @type t :: %{
           period: period(),
           criteria: criteria(),
@@ -68,12 +112,22 @@ defmodule Kathikon.Unique do
   `:unique_opts` of `insert_jobs/2`. No user code: the fingerprint is already
   computed.
 
-    * `fingerprint` — hex SHA-256 of the worker and the criteria's return value
-    * `period` — seconds, or `:infinity`
-    * `timestamp` — the job field `period` is measured from
-    * `states` — job states that count as a conflict
-    * `on_conflict` — `:coalesce` returns the existing job; `:error` returns
+    * `fingerprint` - hex SHA-256 of the worker and the criteria's return value
+    * `period` - seconds, or `:infinity`
+    * `timestamp` - the job field `period` is measured from
+    * `states` - job states that count as a conflict
+    * `on_conflict` - `:coalesce` returns the existing job; `:error` returns
       `{:error, :unique}`
+
+  Example:
+
+      %{
+        fingerprint: "5f1c0a8e9d3b4a7c6e2d1f0a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c",
+        period: 60,
+        timestamp: :inserted_at,
+        states: [:available, :running, :completed],
+        on_conflict: :coalesce
+      }
   """
   @type prepared :: %{
           fingerprint: String.t(),
@@ -162,11 +216,31 @@ defmodule Kathikon.Unique do
 
   The worker module is always hashed on top of this.
 
+  ## Arguments
+
+    * `job` - a `t:Kathikon.Job.t/0`. Only its `queue` and `args` are read.
+
+  ## Returns
+
+  A `{queue, args}` tuple. The function does not fail for a job struct. Passing anything
+  else raises `FunctionClauseError`.
+
   ## Examples
 
-      job = Kathikon.Job.build(MyApp.Worker, %{"id" => 1}, queue: :media)
-      Kathikon.Unique.default_criteria(job)
-      #=> {:media, %{"id" => 1}}
+      iex> job = Kathikon.Job.build(MyApp.EmailWorker, %{"id" => 1}, queue: :media)
+      iex> Kathikon.Unique.default_criteria(job)
+      {:media, %{"id" => 1}}
+
+  It is the value that `unique:` hashes when `:criteria` is omitted, so two jobs with the
+  same queue and args get the same fingerprint:
+
+      iex> a = Kathikon.Job.build(MyApp.EmailWorker, %{"id" => 1}, [])
+      iex> b = Kathikon.Job.build(MyApp.EmailWorker, %{"id" => 1}, [])
+      iex> unique = Kathikon.Unique.normalize!(period: 60)
+      iex> {:ok, pa} = Kathikon.Unique.prepare(a, unique)
+      iex> {:ok, pb} = Kathikon.Unique.prepare(b, unique)
+      iex> pa.fingerprint == pb.fingerprint
+      true
   """
   @spec default_criteria(Job.t()) :: {atom(), map()}
   def default_criteria(%Job{queue: queue, args: args}), do: {queue, args}
@@ -174,23 +248,50 @@ defmodule Kathikon.Unique do
   @doc """
   Computes the fingerprint for `job` and returns the map storage needs.
 
-  `unique` is `false` or resolved options (`t:t/0`). Runs any user `:criteria`
-  function here, in the caller, so it never executes inside a storage
-  transaction.
+  Runs any user `:criteria` function here, in the caller, so it never executes inside a
+  storage transaction.
 
-  ## Return values
+  ## Arguments
 
-    * `{:ok, false}` — uniqueness is off
-    * `{:ok, prepared}` — a `t:prepared/0` map for the backend
-    * `{:error, {:unique_key_failed, reason}}` — the criteria raised (`reason`
-      is the exception), threw or exited (`reason` is `{kind, value}`)
+    * `job` - the built `t:Kathikon.Job.t/0`.
+    * `unique` - `false`, or resolved options (`t:t/0`).
+
+  ## Returns
+
+    * `{:ok, false}` - uniqueness is off.
+    * `{:ok, prepared}` - a `t:prepared/0` map for the backend. The fingerprint depends
+      on the worker module and the criteria's return value only.
+    * `{:error, {:unique_key_failed, reason}}` - the criteria raised (`reason` is the
+      exception), threw or exited (`reason` is `{kind, value}`).
 
   ## Examples
 
-      {:ok, false} = Kathikon.Unique.prepare(job, false)
+  Uniqueness is off:
 
-      {:ok, %{fingerprint: "3373c6a7…", period: 60, on_conflict: :coalesce}} =
-        Kathikon.Unique.prepare(job, resolved)
+      iex> job = Kathikon.Job.build(MyApp.EmailWorker, %{"to" => "a@example.com"}, [])
+      iex> Kathikon.Unique.prepare(job, false)
+      {:ok, false}
+
+  The default criteria, then an explicit one that looks at one key only:
+
+      iex> job = Kathikon.Job.build(MyApp.EmailWorker, %{"to" => "a@example.com", "n" => 1}, [])
+      iex> default = Kathikon.Unique.normalize!(period: 60)
+      iex> {:ok, prepared} = Kathikon.Unique.prepare(job, default)
+      iex> Map.keys(prepared) |> Enum.sort()
+      [:fingerprint, :on_conflict, :period, :states, :timestamp]
+      iex> by_address = Kathikon.Unique.normalize!(period: 60, criteria: fn job -> job.args["to"] end)
+      iex> other = Kathikon.Job.build(MyApp.EmailWorker, %{"to" => "a@example.com", "n" => 2}, [])
+      iex> {:ok, p1} = Kathikon.Unique.prepare(job, by_address)
+      iex> {:ok, p2} = Kathikon.Unique.prepare(other, by_address)
+      iex> p1.fingerprint == p2.fingerprint
+      true
+
+  A criteria function that raises:
+
+      iex> job = Kathikon.Job.build(MyApp.EmailWorker, %{}, [])
+      iex> failing = Kathikon.Unique.normalize!(period: 60, criteria: fn _job -> raise "boom" end)
+      iex> Kathikon.Unique.prepare(job, failing)
+      {:error, {:unique_key_failed, %RuntimeError{message: "boom"}}}
   """
   @spec prepare(Job.t(), false | t()) ::
           {:ok, false | prepared()} | {:error, {:unique_key_failed, term()}}

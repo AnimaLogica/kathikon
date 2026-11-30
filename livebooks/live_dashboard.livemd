@@ -28,7 +28,7 @@ This notebook starts a single-file Phoenix app with
 
 A publisher process inserts a job every 750 ms. About 9 in 10 succeed. Every 10th fails and becomes `:retryable`.
 
-Kathikon runs on its default Mnesia backend, in RAM. The same page works with the Ecto backend, see the [Ecto backend guide](https://hexdocs.pm/kathikon/ecto-backend.html).
+Kathikon runs on its default Mnesia backend, in RAM. The same page works with the Ecto backend (PostgreSQL, MySQL or SQLite). See the [Ecto backend guide](https://hexdocs.pm/kathikon/ecto-backend.html).
 
 Sibling: `examples/live_dashboard_ops.exs`
 
@@ -36,7 +36,7 @@ Sibling: `examples/live_dashboard_ops.exs`
 
 1. Free port 4000.
 2. Evaluate the install cell at the top, then the **Start** cell below. It opens the control panel in your browser.
-3. To run against a checkout of the repository instead of the Hex release, swap the commented path dependency into the install cell.
+3. To run against a checkout of the repository instead of the Hex release, comment out the Hex line in the install cell and uncomment the `path:` line.
 
 ---
 

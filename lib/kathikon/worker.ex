@@ -38,8 +38,9 @@ defmodule Kathikon.Worker do
   Every failed attempt appends an entry to `job.errors` (see
   `Kathikon.errors/1`). `reason` is stored as a string.
 
-  Do not return any other value. The dispatcher has no handler for it, so the
-  dispatcher process crashes and the job stays `:running`.
+  Any other return value is a bug in the worker. The job fails with
+  `{:invalid_return, value}` and retries like `{:error, reason}`, and the dispatcher keeps
+  running.
 
   ## Examples
 
@@ -179,9 +180,6 @@ defmodule Kathikon.Worker do
       iex> {second.id == first.id, third.id == first.id}
       {true, false}
 
-  Any other return value fails the job with `{:invalid_return, value}` and is
-  retried like `{:error, reason}`.
-
   See `docs/guides/workers.md`.
   """
 
@@ -209,8 +207,10 @@ defmodule Kathikon.Worker do
     * `{:sleep, seconds}` - run the job again after `seconds`, a positive integer.
       Not a failure.
 
-  An exception, throw or exit raised in the function is turned into
-  `{:error, reason}`. Any other return value is not supported.
+  An exception, throw or exit raised in the function fails the attempt as
+  `{:error, reason}` (see the module documentation for the reasons). Any other return
+  value fails the attempt with `{:invalid_return, value}`. `{:sleep, value}` with
+  anything but a positive integer fails it with `{:invalid_sleep, value}`.
 
   ## Examples
 

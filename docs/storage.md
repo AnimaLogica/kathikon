@@ -43,4 +43,4 @@ Keep args small and pass ids that refer to your own data.
 | `:kathikon_schedules` | Built-in recurring registrations |
 | `:kathikon_unique` | Uniqueness fingerprint to job id (a bag) |
 
-The Ecto backend has the same tables except the unique table: `kathikon_jobs`, `kathikon_history`, `kathikon_batches` and `kathikon_schedules`. The uniqueness fingerprint is a column on `kathikon_jobs`.
+The Ecto backend has the same tables except the unique table: `kathikon_jobs`, `kathikon_history`, `kathikon_batches` and `kathikon_schedules`, plus `kathikon_meta` for the schema version. The uniqueness fingerprint is a column on `kathikon_jobs`.

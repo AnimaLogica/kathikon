@@ -3,7 +3,7 @@ defmodule Kathikon.Queue do
   Supervisor that owns one `Kathikon.Dispatcher` per queue.
 
   The module is a `DynamicSupervisor` registered as `Kathikon.Queue`. The
-  Kathikon runtime starts it and then calls `start_configured/0`. After that
+  Kathikon runtime starts it and then calls `start_configured/0`, again after every restart of this supervisor. After that
   `Kathikon.insert/3`, `Kathikon.schedule/3` and the scheduler call
   `ensure_started/1` with the target queue of every job, so a queue that is
   not in the configuration gets a dispatcher the first time a job is inserted
@@ -126,7 +126,9 @@ defmodule Kathikon.Queue do
   @doc """
   Starts a dispatcher for every queue in `config :kathikon, queues: [...]`.
 
-  The Kathikon runtime calls this once at boot. It starts nothing when
+  The Kathikon runtime calls this at boot and after every restart of
+  `Kathikon.Queue`, so a restart does not leave the node without dispatchers.
+  It starts nothing when
   `config :kathikon, dispatch: false`. Running dispatchers are left alone, so
   calling it again is safe.
 

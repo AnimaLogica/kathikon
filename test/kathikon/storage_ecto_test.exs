@@ -1,3 +1,20 @@
+defmodule Kathikon.Test.EctoMigrationPinnedV1 do
+  @moduledoc false
+  use Ecto.Migration
+
+  # Pins version 1; `down` leaves the tables alone so the test can clean up.
+  def up, do: Kathikon.Storage.Ecto.Migration.up(version: 1)
+  def down, do: :ok
+end
+
+defmodule Kathikon.Test.EctoMigrationBadVersion do
+  @moduledoc false
+  use Ecto.Migration
+
+  def up, do: Kathikon.Storage.Ecto.Migration.up(version: 99)
+  def down, do: :ok
+end
+
 defmodule Kathikon.Storage.EctoTest do
   use ExUnit.Case, async: false
 
@@ -117,6 +134,108 @@ defmodule Kathikon.Storage.EctoTest do
       names = EctoSupport.index_names("kathikon_jobs")
       assert "kathikon_jobs_claim_index" in names
       assert "kathikon_jobs_unique_index" in names
+    end
+  end
+
+  describe "schema versions" do
+    alias Kathikon.Storage.Ecto.Migration
+
+    defp migrate(migrations, direction) do
+      Ecto.Migrator.run(EctoSupport.repo(), migrations, direction, all: true, log: false)
+    end
+
+    test "the migration records the current version" do
+      assert Migration.migrated_version(EctoSupport.repo()) == Migration.current_version()
+
+      assert %{rows: [["1"]]} =
+               EctoSupport.query!("SELECT value FROM kathikon_meta WHERE name = 'version'")
+    end
+
+    test "down to version 1 drops the version, and a pinned up brings it back" do
+      assert [1] = migrate([{1, Kathikon.Test.EctoMigration}], :down)
+      assert Migration.migrated_version(EctoSupport.repo()) == 0
+
+      assert [2] = migrate([{2, Kathikon.Test.EctoMigrationPinnedV1}], :up)
+      assert Migration.migrated_version(EctoSupport.repo()) == 1
+      assert {:ok, _} = EctoSupport.query("SELECT 1 FROM kathikon_jobs")
+    after
+      migrate([{2, Kathikon.Test.EctoMigrationPinnedV1}], :down)
+      migrate([{1, Kathikon.Test.EctoMigration}], :up)
+    end
+
+    test "up does nothing when the stored version is already reached" do
+      {:ok, job} = Storage.insert(Job.build(SuccessWorker, %{}, []))
+
+      assert [2] = migrate([{2, Kathikon.Test.EctoMigrationPinnedV1}], :up)
+      assert {:ok, _} = Storage.fetch(job.id)
+    after
+      migrate([{2, Kathikon.Test.EctoMigrationPinnedV1}], :down)
+    end
+
+    test "up rejects a version this release does not have" do
+      error =
+        assert_raise ArgumentError, fn ->
+          migrate([{3, Kathikon.Test.EctoMigrationBadVersion}], :up)
+        end
+
+      assert error.message =~ "from 1 to 1"
+      assert Migration.migrated_version(EctoSupport.repo()) == 1
+    end
+
+    test "setup refuses a schema whose version is not recorded" do
+      EctoSupport.query!("DELETE FROM kathikon_meta WHERE name = 'version'")
+
+      try do
+        error = assert_raise RuntimeError, fn -> EctoStorage.setup() end
+        assert error.message =~ "schema version is not recorded"
+        assert error.message =~ "Kathikon.Storage.Ecto.Migration.up/0"
+      after
+        EctoSupport.query!("INSERT INTO kathikon_meta (name, value) VALUES ('version', '1')")
+      end
+    end
+
+    test "setup accepts a schema newer than this release" do
+      EctoSupport.query!("UPDATE kathikon_meta SET value = '2' WHERE name = 'version'")
+
+      try do
+        assert :ok = EctoStorage.setup()
+      after
+        EctoSupport.query!("UPDATE kathikon_meta SET value = '1' WHERE name = 'version'")
+      end
+    end
+
+    test "write_schedule fills the last_fired_at column" do
+      fired_at = ~U[2026-11-30 10:15:00.123456Z]
+
+      {:ok, _} =
+        EctoStorage.write_schedule(%{
+          id: "schedule-column-test",
+          worker: SuccessWorker,
+          args: %{},
+          cron: "* * * * *",
+          queue: :default,
+          opts: [],
+          last_fired_at: fired_at
+        })
+
+      %{rows: [[stored]]} =
+        EctoSupport.query!(
+          "SELECT last_fired_at FROM kathikon_schedules WHERE id = 'schedule-column-test'"
+        )
+
+      assert stored |> to_datetime() |> DateTime.compare(fired_at) == :eq
+    end
+  end
+
+  # SQLite returns timestamps as ISO 8601 text, PostgreSQL and MySQL as
+  # `NaiveDateTime` or `DateTime`.
+  defp to_datetime(%DateTime{} = value), do: value
+  defp to_datetime(%NaiveDateTime{} = value), do: DateTime.from_naive!(value, "Etc/UTC")
+
+  defp to_datetime(value) when is_binary(value) do
+    case DateTime.from_iso8601(value) do
+      {:ok, datetime, _offset} -> datetime
+      _ -> value |> NaiveDateTime.from_iso8601!() |> DateTime.from_naive!("Etc/UTC")
     end
   end
 

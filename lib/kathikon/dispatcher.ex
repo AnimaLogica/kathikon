@@ -29,7 +29,9 @@ defmodule Kathikon.Dispatcher do
        Jobs come highest `priority` first, then by oldest `available_at`. Each
        claimed job goes from `:claimed` to `:running`, so no job stays
        `:claimed`, and two dispatchers never get the same job. If storage
-       returns an error, the poll ends and the next poll tries again.
+       returns an error, the poll ends and the next poll tries again. If
+       storage cannot be reached (see "Storage outages" below), the next poll
+       waits longer.
     4. For every job started, the dispatcher emits `[:kathikon, :dispatcher, :poll]`
        (measurement `%{count: 1}`), `[:kathikon, :job, :claimed]` and
        `[:kathikon, :job, :started]`, then starts a linked task that runs
@@ -69,6 +71,22 @@ defmodule Kathikon.Dispatcher do
   meanwhile), the dispatcher drops the outcome without events and the job keeps
   the state storage has. After a completed, failed or discarded job is written,
   the dispatcher tells `Kathikon.Batch` so the parent batch can advance.
+
+  ## Storage outages
+
+  When a claim or a result write fails because the database cannot be reached
+  (a lost connection, a database driver error, or a pool or repo process that is
+  gone or does not answer), the dispatcher logs a warning, emits
+  `[:kathikon, :storage, :error]` and carries on:
+
+    * After a failed claim, the next poll waits twice as long as the last one, up
+      to 30 seconds. The first successful claim restores `poll_interval`.
+    * A result that could not be written is kept in the dispatcher and written
+      again with the same backoff, so a short outage does not leave a finished
+      job `:running`. Its events fire once the write succeeds. The same applies
+      to telling `Kathikon.Batch` about the finished job.
+
+  Any other exception from storage still crashes the dispatcher.
 
   ## Telemetry
 
@@ -118,7 +136,7 @@ defmodule Kathikon.Dispatcher do
 
   use GenServer
 
-  alias Kathikon.{Batch, Job, QueueControl, Storage, Telemetry}
+  alias Kathikon.{Batch, Job, QueueControl, Storage, StorageGuard, Telemetry}
 
   @poll_message :poll
 
@@ -145,7 +163,11 @@ defmodule Kathikon.Dispatcher do
       poll_interval: poll_interval,
       storage: storage,
       running: %{},
-      dispatcher_id: self()
+      dispatcher_id: self(),
+      # Polls in a row that could not reach storage; it sets the backoff.
+      failures: 0,
+      # Results that could not be written yet, by job id.
+      pending: %{}
     }
 
     schedule_poll(poll_interval)
@@ -161,8 +183,15 @@ defmodule Kathikon.Dispatcher do
         maybe_claim_jobs(state)
       end
 
-    schedule_poll(state.poll_interval)
+    schedule_poll(StorageGuard.next_interval(state.poll_interval, state.failures))
     {:noreply, state}
+  end
+
+  def handle_info({:retry_result, job_id}, state) do
+    case Map.pop(state.pending, job_id) do
+      {nil, _pending} -> {:noreply, state}
+      {entry, pending} -> {:noreply, finish(%{state | pending: pending}, entry)}
+    end
   end
 
   @impl true
@@ -188,15 +217,22 @@ defmodule Kathikon.Dispatcher do
   defp claim_and_run(state, slots) do
     claimant = build_claimant(state)
 
-    case state.storage.claim_and_start_available_jobs(state.queue, slots, claimant) do
+    claim = fn -> state.storage.claim_and_start_available_jobs(state.queue, slots, claimant) end
+
+    case StorageGuard.run(:claim, claim) do
       {:ok, jobs} ->
+        state = %{state | failures: 0}
+
         Enum.reduce(jobs, state, fn running, acc ->
           emit_claim_telemetry(state.queue, running)
           run_job(acc, running)
         end)
 
+      {:error, {:storage_unavailable, _}} ->
+        %{state | failures: state.failures + 1}
+
       {:error, _} ->
-        state
+        %{state | failures: 0}
     end
   end
 
@@ -248,14 +284,53 @@ defmodule Kathikon.Dispatcher do
   @impl true
   def handle_cast({:job_finished, job, result, duration, attempt, storage}, state) do
     metadata = Map.merge(job_metadata(job), %{attempt: attempt, duration: duration})
-    updated = persist_job_result(storage, job, result, metadata, duration)
 
-    case updated do
-      {:ok, finished} -> Batch.handle_child_finished(finished)
-      _ -> :ok
+    entry = %{
+      step: :persist,
+      job: job,
+      result: result,
+      duration: duration,
+      metadata: metadata,
+      storage: storage,
+      failures: 0
+    }
+
+    {:noreply, finish(state, entry)}
+  end
+
+  # Writes a finished job's result, then tells its batch. When storage cannot
+  # be reached, the entry is kept and the step is tried again after a backoff,
+  # so a short outage does not lose the result. Events fire once the write
+  # succeeds.
+  defp finish(state, %{step: :persist} = entry) do
+    persist = fn ->
+      persist_job_result(entry.storage, entry.job, entry.result, entry.metadata, entry.duration)
     end
 
-    {:noreply, state}
+    case StorageGuard.run(:job_result, persist) do
+      {:error, {:storage_unavailable, _}} ->
+        keep_pending(state, entry)
+
+      {:ok, finished} ->
+        finish(state, %{entry | step: {:batch, finished}, failures: 0})
+
+      _ ->
+        state
+    end
+  end
+
+  defp finish(state, %{step: {:batch, finished}} = entry) do
+    case StorageGuard.run(:batch_child_finished, fn -> Batch.handle_child_finished(finished) end) do
+      {:error, {:storage_unavailable, _}} -> keep_pending(state, entry)
+      _ -> state
+    end
+  end
+
+  defp keep_pending(state, entry) do
+    entry = %{entry | failures: entry.failures + 1}
+    delay = StorageGuard.next_interval(state.poll_interval, entry.failures)
+    Process.send_after(self(), {:retry_result, entry.job.id}, delay)
+    %{state | pending: Map.put(state.pending, entry.job.id, entry)}
   end
 
   defp persist_job_result(storage, job, result, metadata, duration) do

@@ -120,6 +120,7 @@ defmodule Kathikon.TestSupport do
     Mox.stub(@mock, :list_history, fn _ -> {:ok, []} end)
     Mox.stub(@mock, :promote_scheduled, fn _ -> 0 end)
     Mox.stub(@mock, :prunable_jobs, fn _ -> [] end)
+    Mox.stub(@mock, :prune, fn _cutoff, _limit -> {0, []} end)
     Mox.stub(@mock, :delete, fn _ -> :ok end)
     Mox.stub(@mock, :all, fn -> [] end)
     Mox.stub(@mock, :setup, fn -> :ok end)

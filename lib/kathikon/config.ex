@@ -17,6 +17,7 @@ defmodule Kathikon.Config do
   | `:scheduler_interval` | `scheduler_interval/0` | `1_000` | milliseconds |
   | `:prune_interval` | `prune_interval/0` | `60_000` | milliseconds |
   | `:retention_period` | `retention_period/0` | 7 days in milliseconds | milliseconds |
+  | `:prune_batch_size` | `prune_batch_size/0` | `500` | positive integer |
   | `:max_attempts` | `max_attempts/0` | `20` | positive integer |
   | `:insert_many_chunk_size` | `insert_many_chunk_size/0` | `500` | positive integer |
   | `:timezone` | `timezone/0` | `"Etc/UTC"` | IANA zone name, a string |
@@ -25,6 +26,7 @@ defmodule Kathikon.Config do
   | `:repo` | `repo/0`, `repo!/0` | `nil` | Ecto repo module |
   | `:autostart` | `autostart?/0` | `true` | boolean |
   | `:dispatch` | `dispatch?/0` | `true` | boolean |
+  | `:undecodable` | `undecodable/0` | `:skip` | `:skip` or `:cancel` |
   | `:mnesia_copies` | `mnesia_copies/0` | `:auto` | `:auto`, `:ram` or `:disc` |
 
   Other keys are read where they are used: `:storage_backend` (the
@@ -61,6 +63,7 @@ defmodule Kathikon.Config do
   @default_scheduler_interval 1_000
   @default_prune_interval 60_000
   @default_retention_period :timer.hours(24 * 7)
+  @default_prune_batch_size 500
   @default_max_attempts 20
   @default_timezone "Etc/UTC"
   @default_insert_many_chunk_size 500
@@ -209,6 +212,22 @@ defmodule Kathikon.Config do
   """
   @spec retention_period() :: pos_integer()
   def retention_period, do: get(:retention_period, @default_retention_period)
+
+  @doc """
+  Returns how many jobs the pruner deletes in one transaction.
+
+  Config key: `:prune_batch_size`. Default: `500`. The pruner deletes batches until
+  one comes back smaller than this, or until it has spent 5 seconds in the tick, so a
+  large backlog is worked off over several ticks instead of in one long transaction.
+
+  ## Examples
+
+      iex> :ok = Application.delete_env(:kathikon, :prune_batch_size)
+      iex> Kathikon.Config.prune_batch_size()
+      500
+  """
+  @spec prune_batch_size() :: pos_integer()
+  def prune_batch_size, do: get(:prune_batch_size, @default_prune_batch_size)
 
   @doc """
   Returns the default `:max_attempts` of a new job.
@@ -395,6 +414,30 @@ defmodule Kathikon.Config do
   """
   @spec dispatch?() :: boolean()
   def dispatch?, do: get(:dispatch, true) != false
+
+  @doc """
+  Returns what `Kathikon.Storage.Ecto` does when a claim finds a job whose payload
+  this node cannot decode: `:skip` or `:cancel`.
+
+  Config key: `:undecodable`. Default: `:skip`, which leaves the job available for a
+  node that can decode it, for example one running another release during a rolling
+  deploy. `:cancel` cancels it at once, with the reason `:undecodable` in its
+  history. Choose `:cancel` only when every node that polls a queue always runs the
+  same code. Any value other than `:cancel` means `:skip`. See "Jobs this node cannot
+  read" in `Kathikon.Storage.Ecto`.
+
+  ## Examples
+
+      iex> :ok = Application.delete_env(:kathikon, :undecodable)
+      iex> Kathikon.Config.undecodable()
+      :skip
+      iex> :ok = Application.put_env(:kathikon, :undecodable, :cancel)
+      iex> Kathikon.Config.undecodable()
+      :cancel
+      iex> :ok = Application.delete_env(:kathikon, :undecodable)
+  """
+  @spec undecodable() :: :skip | :cancel
+  def undecodable, do: if(get(:undecodable, :skip) == :cancel, do: :cancel, else: :skip)
 
   @doc """
   Returns the Mnesia table copy type: `:ram` or `:disc`.

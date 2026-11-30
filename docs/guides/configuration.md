@@ -38,6 +38,7 @@ config :kathikon,
 | `:scheduler_interval` | `1000` | Scheduler tick period (ms) |
 | `:prune_interval` | `60000` | Pruner tick period (ms) |
 | `:retention_period` | `604800000` (7 days) | How long the pruner keeps terminal jobs (ms) |
+| `:prune_batch_size` | `500` | Jobs the pruner deletes per transaction. It deletes batches for up to 5 seconds per tick |
 | `:max_attempts` | `20` | Default retry limit for new jobs |
 | `:insert_many_chunk_size` | `500` | Jobs per `insert_many/2` storage transaction |
 | `:timezone` | `"Etc/UTC"` | IANA zone for cron and naive `schedule_at` |
@@ -46,6 +47,7 @@ config :kathikon,
 | `:repo` | none | Ecto repo used by `Kathikon.Storage.Ecto` |
 | `:autostart` | `true` | Start Kathikon with the `:kathikon` application. Set `false` and add `Kathikon` to your supervision tree after the repo |
 | `:dispatch` | `true` | Run queue dispatchers on this node. Set `false` for scripts that only enqueue |
+| `:undecodable` | `:skip` | Ecto backend: what a claim does with a job this node cannot decode, `:skip` or `:cancel`. See [Args and rolling deploys](ecto-backend.md#args-and-rolling-deploys) |
 | `:scheduler` | `Kathikon.Scheduler.BuiltIn` | Scheduler adapter module |
 | `:cron_tick` | `true` | Start `Kathikon.Scheduler.BuiltIn.Tick`. Set `false` in tests |
 | `:quantum_scheduler` | none | Quantum scheduler module when `:scheduler` is `Kathikon.Scheduler.Quantum` |
@@ -104,6 +106,8 @@ config :kathikon,
 ```
 
 See the [Ecto backend guide](ecto-backend.md) for the migration and the supervision order.
+
+`undecodable` (default `:skip`) decides what a claim does with a job this node cannot decode, for example one whose worker module only exists in another release: `:skip` leaves it for another node, `:cancel` cancels it. See [Args and rolling deploys](ecto-backend.md#args-and-rolling-deploys).
 
 ## Reading config in code
 

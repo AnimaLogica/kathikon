@@ -3,11 +3,9 @@
 ```elixir
 Mix.install(
   [
-    {:kathikon, path: Path.expand("..", __DIR__), env: :prod},
-    # {:kathikon, "~> 0.6.0"},
-    {:kino, "~> 0.19.0"},
-    {:kino_vega_lite, "~> 0.1.11"},
-    {:tzdata, "~> 1.2"}
+    {:kathikon, "~> 0.6.0"},
+    # {:kathikon, path: Path.expand("..", __DIR__), env: :prod},
+    {:kino, "~> 0.19.0"}
   ],
   config: [
     kathikon: [
@@ -31,7 +29,7 @@ Mix.install(
 
 **Kathikon** is a BEAM-native durable job queue. A job moves through explicit states: `scheduled`, `available`, `claimed`, `running`, and then `completed`, `retryable` (with another attempt to come), `dead`, `discarded` or `cancelled`. A batch parent also passes through `waiting_for_children`.
 
-This notebook installs Kathikon v0.6.0 from Hex and uses the default Mnesia backend, in RAM. Kathikon can also store jobs in PostgreSQL through Ecto. See the [Ecto backend guide](https://hexdocs.pm/kathikon/ecto-backend.html). That backend needs a database, so this notebook does not use it.
+This notebook installs Kathikon v0.6.0 from Hex and uses the default Mnesia backend, in RAM. Kathikon can also store jobs in PostgreSQL, MySQL or SQLite through Ecto. See the [Ecto backend guide](https://hexdocs.pm/kathikon/ecto-backend.html). That backend needs a repo and a database, so this notebook does not use it.
 
 Run the setup cells from top to bottom, then try each section.
 
@@ -41,7 +39,7 @@ Run the setup cells from top to bottom, then try each section.
 
 Livebook runs on a named node that has no Mnesia disc directory, so the config sets `mnesia_copies: :ram`. Kathikon also picks RAM by itself when the node name contains `livebook`.
 
-To run the notebook against a checkout of the repository, swap the commented path dependency into the list. The `env: :prod` option makes `Mix.install` fetch only runtime dependencies. With the default `:dev` it would also fetch development tools such as `ex_doc` and `sobelow`.
+To run the notebook against a checkout of the repository, comment out the Hex line and uncomment the `path:` line. The `env: :prod` option on that line makes `Mix.install` fetch only runtime dependencies. With the default `:dev` it would also fetch development tools such as `ex_doc` and `sobelow`.
 
 <!-- livebook:{"break_markdown":true} -->
 

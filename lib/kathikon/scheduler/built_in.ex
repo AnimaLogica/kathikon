@@ -24,6 +24,14 @@ defmodule Kathikon.Scheduler.BuiltIn do
   insert returns an error, the schedule is not marked as fired and the next
   tick in the same minute tries again.
 
+  Every node runs the tick. With a storage backend that implements
+  `c:Kathikon.Storage.lock_schedule/2` (Mnesia and `Kathikon.Storage.Ecto` do),
+  a run fires once even when several nodes tick at the same moment: the insert
+  and the new `last_fired_at` are written in one transaction while the
+  schedule is locked, and a node that waited for the lock finds the run already
+  fired. `update_schedule/2` takes the same lock, so an update never undoes a
+  run that fired meanwhile.
+
   Matching is per minute and uses the configured timezone, see
   `Kathikon.Cron.Expression` and `Kathikon.Timezone`. The tick does not catch
   up: a minute that no tick lands in is skipped. Cron syntax is limited to `*`
@@ -285,11 +293,13 @@ defmodule Kathikon.Scheduler.BuiltIn do
   @impl true
   @spec update_schedule(String.t(), keyword()) :: {:ok, schedule()} | {:error, term()}
   def update_schedule(schedule_id, opts) do
-    with {:ok, schedule} <- fetch_schedule(schedule_id),
-         :ok <- validate_cron_change(opts),
-         updated <- build_updated_schedule(schedule, opts),
-         {:ok, _} <- Storage.write_schedule(updated) do
-      {:ok, updated}
+    # The update runs under the schedule's lock on the stored schedule, so it
+    # cannot write back a `last_fired_at` that a cron run changed meanwhile.
+    with :ok <- validate_cron_change(opts) do
+      Storage.lock_schedule(schedule_id, fn schedule ->
+        updated = build_updated_schedule(schedule, opts)
+        {:write, updated, updated}
+      end)
     end
   end
 
@@ -383,21 +393,23 @@ defmodule Kathikon.Scheduler.BuiltIn do
     |> Enum.reduce(0, &fire_schedule_if_due(&1, &2, now))
   end
 
+  # The check on the listed schedule skips the ones that are plainly not due
+  # without taking a lock. A due one is fired under its lock, which checks again.
   defp fire_schedule_if_due(schedule, count, now) do
-    if Expression.due?(schedule.cron, schedule.last_fired_at, now) do
-      fire_schedule(schedule, count, now)
-    else
-      count
-    end
+    if due?(schedule, now),
+      do: count + fire_schedule(schedule.id, now),
+      else: count
   end
 
-  defp fire_schedule(schedule, count, now) do
-    opts = Keyword.merge(schedule.opts, queue: schedule.queue)
-
-    case Kathikon.insert_with_status(schedule.worker, schedule.args, opts) do
-      {:ok, job, :inserted} ->
-        mark_schedule_fired(schedule, now)
-
+  # Every node ticks, so two nodes can find the same run due at once. The
+  # insert and the new `last_fired_at` are written in one transaction under the
+  # schedule's lock: the second node waits, then reads the `last_fired_at` the
+  # first one wrote and finds the run no longer due. An insert error rolls the
+  # whole run back, so the next tick tries again. Returns 1 when this call
+  # inserted the run's job, else 0.
+  defp fire_schedule(id, now) do
+    case Storage.lock_schedule(id, &insert_run(&1, now)) do
+      {:ok, {:inserted, schedule, job}} ->
         Telemetry.event([:scheduler, :fired], %{count: 1}, %{
           worker: schedule.worker,
           schedule_id: schedule.id,
@@ -405,27 +417,46 @@ defmodule Kathikon.Scheduler.BuiltIn do
           queue: job.queue
         })
 
-        count + 1
+        1
 
-      # A unique duplicate of this run already exists. The run is done, so
-      # mark it fired; otherwise every tick would retry the same insert.
-      {:ok, _job, :coalesced} ->
-        mark_schedule_fired(schedule, now)
-        count
-
+      # A unique duplicate of this run already exists, and the failed insert
+      # rolled the transaction back. The run is done, so mark it fired in a new
+      # one; otherwise every tick in the minute would retry the same insert.
       {:error, :unique} ->
-        mark_schedule_fired(schedule, now)
-        count
+        _ = mark_fired(id, now)
+        0
 
-      {:error, _} ->
-        count
+      _other ->
+        0
     end
   end
 
-  defp mark_schedule_fired(schedule, now) do
-    {:ok, _} = Storage.write_schedule(%{schedule | last_fired_at: now})
-    :ok
+  defp insert_run(schedule, now) do
+    if due?(schedule, now) do
+      opts = Keyword.merge(schedule.opts, queue: schedule.queue)
+
+      case Kathikon.insert_with_status(schedule.worker, schedule.args, opts) do
+        {:ok, job, :inserted} -> {:write, fired(schedule, now), {:inserted, schedule, job}}
+        # A unique duplicate already exists: the run is done.
+        {:ok, _job, :coalesced} -> {:write, fired(schedule, now), :coalesced}
+        {:error, reason} -> {:error, reason}
+      end
+    else
+      {:ok, :not_due}
+    end
   end
+
+  defp mark_fired(id, now) do
+    Storage.lock_schedule(id, fn schedule ->
+      if due?(schedule, now),
+        do: {:write, fired(schedule, now), :marked},
+        else: {:ok, :not_due}
+    end)
+  end
+
+  defp due?(schedule, now), do: Expression.due?(schedule.cron, schedule.last_fired_at, now)
+
+  defp fired(schedule, now), do: %{schedule | last_fired_at: now}
 
   defp validate_cron_change(opts) do
     case Keyword.get(opts, :cron) do

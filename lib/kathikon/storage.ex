@@ -85,6 +85,7 @@ defmodule Kathikon.Storage do
   | `c:defer_job/3` | dispatchers, for `{:sleep, seconds}` results | `UndefinedFunctionError` |
   | `c:promote_scheduled/1` | the scheduler promoter | `UndefinedFunctionError`: scheduled jobs never become available |
   | `c:prunable_jobs/1`, `c:delete/1` | the pruner, the dashboard | `UndefinedFunctionError` |
+  | `c:prune/2` | the pruner | the pruner falls back to `c:prunable_jobs/1` and `c:delete/1`, which load every prunable job at once |
   | batch callbacks | `Kathikon.Batch` | `UndefinedFunctionError`: batches cannot run |
   | schedule callbacks | the built-in scheduler (`Kathikon.Scheduler.schedule/3` with `:cron`) | `UndefinedFunctionError`: recurring schedules cannot run |
 
@@ -92,7 +93,9 @@ defmodule Kathikon.Storage do
   `c:record_batch_appended/2`, `c:record_batch_child_finished/1`, `c:write_batch/1`,
   `c:fetch_batch/1` and `c:list_batches/0`. The schedule callbacks are
   `c:write_schedule/1`, `c:fetch_schedule/1`, `c:delete_schedule/1` and
-  `c:list_schedules/0`.
+  `c:list_schedules/0`. `c:lock_schedule/2` is optional on its own: without it, cron
+  runs fire through a read, call and write with no lock, which is safe only when one
+  node runs the cron tick.
 
   ## Writing a backend
 
@@ -993,6 +996,34 @@ defmodule Kathikon.Storage do
 
   `Kathikon.Pruner` calls it on every tick with the same cutoff it uses for pruning.
   Without this callback, nothing is cleared.
+
+  ## Arguments
+
+    * `cutoff` - a `t:DateTime.t/0`. A `:failed` or `:dead` job whose failure time is
+      earlier than this stops blocking inserts.
+
+  ## Returns
+
+  The number of entries cleared, `0` when there were none. The callback does not return
+  an error tuple. A backend that cannot clear an entry should raise.
+
+  ## Example implementation
+
+  A backend that keeps fingerprints in a map next to the jobs:
+
+  ```elixir
+  @impl Kathikon.Storage
+  def clear_unique_index(cutoff) do
+    stale =
+      for {fingerprint, %{state: state, failed_at: failed_at}} <- fingerprints(),
+          state in [:failed, :dead],
+          DateTime.compare(failed_at, cutoff) == :lt,
+          do: fingerprint
+
+    Enum.each(stale, &delete_fingerprint/1)
+    length(stale)
+  end
+  ```
   """
   @callback clear_unique_index(DateTime.t()) :: non_neg_integer()
 
@@ -1534,6 +1565,38 @@ defmodule Kathikon.Storage do
   """
   @callback prunable_jobs(DateTime.t()) :: [Job.t()]
 
+  @typedoc """
+  A job that `c:prune/2` deleted: its `:id`, `:queue` and `:state`.
+  """
+  @type pruned_job :: %{id: String.t(), queue: atom() | String.t(), state: Job.state()}
+
+  @doc """
+  Optional. Deletes up to `limit` prunable jobs in one transaction.
+
+  Prunable means the same as in `c:prunable_jobs/1`. The oldest finished jobs go
+  first. Each job is deleted with its history events and its uniqueness record, as
+  with `c:delete/1`. A backend that several nodes share should skip rows another
+  pruner holds (`FOR UPDATE SKIP LOCKED`), so pruners on different nodes do not wait
+  for or deadlock on each other. The pruner calls it repeatedly until a batch comes
+  back smaller than `limit`. Without it, `Kathikon.Storage.prune/2` uses
+  `c:prunable_jobs/1` and `c:delete/1`.
+
+  ## Arguments
+
+    * `cutoff` - jobs finished at or before this time are deleted.
+    * `limit` - the most jobs to delete, a positive integer.
+
+  ## Returns
+
+  `{count, pruned}`, where `pruned` lists each deleted job as a `t:pruned_job/0`, read
+  from the stored columns so that the payload need not be decoded.
+
+  ```elixir
+  {count, _pruned} = Kathikon.Storage.prune(DateTime.add(DateTime.utc_now(), -7, :day), 500)
+  ```
+  """
+  @callback prune(DateTime.t(), pos_integer()) :: {non_neg_integer(), [pruned_job()]}
+
   @doc """
   Optional. Permanently removes a job, its history events and its uniqueness record.
 
@@ -1814,6 +1877,54 @@ defmodule Kathikon.Storage do
   """
   @callback list_schedules() :: [schedule()]
 
+  @typedoc """
+  The function `c:lock_schedule/2` calls with the locked schedule. It returns one of:
+
+    * `{:write, schedule, result}` - store `schedule` (same id) and commit.
+    * `{:ok, result}` - commit without changing the schedule.
+    * `{:error, reason}` - roll back everything the function wrote.
+  """
+  @type schedule_fun ::
+          (schedule() -> {:write, schedule(), term()} | {:ok, term()} | {:error, term()})
+
+  @doc """
+  Optional. Runs a function on a schedule while holding a write lock on it.
+
+  In one transaction, the backend reads the schedule with a lock that keeps any
+  other `lock_schedule/2` on the same id waiting, calls `fun` with it, and then
+  stores, commits or rolls back as `fun` returns (see `t:schedule_fun/0`). Writes
+  that `fun` makes through `Kathikon` itself, such as inserting a job, join the
+  transaction, so they commit or roll back with it. An exception raised in `fun`
+  rolls back the transaction and is re-raised.
+
+  `Kathikon.Scheduler.BuiltIn` uses it so that a cron run fires once even when
+  several nodes tick at the same moment: the second node waits for the lock, then
+  sees the `last_fired_at` the first one wrote. Without the callback,
+  `Kathikon.Storage.lock_schedule/2` reads, calls and writes without a lock, which
+  is safe only on one node.
+
+  ## Arguments
+
+    * `id` - the schedule id.
+    * `fun` - a `t:schedule_fun/0`.
+
+  ## Returns
+
+    * `{:ok, result}` - `fun` returned `{:write, _, result}` or `{:ok, result}`, and
+      the transaction committed.
+    * `{:error, :not_found}` - no such schedule. `fun` was not called.
+    * `{:error, reason}` - `fun` returned `{:error, reason}`, or the transaction
+      failed.
+
+  ```elixir
+  {:ok, :done} =
+    Kathikon.Storage.lock_schedule("nightly", fn schedule ->
+      {:write, %{schedule | cron: "0 4 * * *"}, :done}
+    end)
+  ```
+  """
+  @callback lock_schedule(String.t(), schedule_fun()) :: {:ok, term()} | {:error, term()}
+
   @optional_callbacks [
     clear_unique_index: 1,
     write_batch: 1,
@@ -1828,6 +1939,7 @@ defmodule Kathikon.Storage do
     fetch_schedule: 1,
     delete_schedule: 1,
     list_schedules: 0,
+    lock_schedule: 2,
     start_job: 3,
     claim_and_start_available_jobs: 3,
     defer_job: 3,
@@ -1838,6 +1950,7 @@ defmodule Kathikon.Storage do
     claim: 2,
     promote_scheduled: 1,
     prunable_jobs: 1,
+    prune: 2,
     delete: 1,
     all: 0,
     list_jobs_page: 1,
@@ -2142,6 +2255,24 @@ defmodule Kathikon.Storage do
   Removes rows whose job is gone, and rows whose job is `:failed` or `:dead` and failed
   before `cutoff`. The jobs are kept. Returns `0` when the backend does not implement the
   callback.
+
+  ## Arguments
+
+    * `cutoff` - a `t:DateTime.t/0`. Failed and dead jobs that failed before it no longer
+      block inserts.
+
+  ## Returns
+
+  The number of entries cleared, as a non-negative integer. It does not return an error
+  tuple.
+
+  ## Examples
+
+  Nothing to clear:
+
+      iex> cutoff = DateTime.add(DateTime.utc_now(), -3600, :second)
+      iex> Kathikon.Storage.clear_unique_index(cutoff)
+      0
   """
   @spec clear_unique_index(DateTime.t()) :: non_neg_integer()
   def clear_unique_index(cutoff) do
@@ -2275,6 +2406,9 @@ defmodule Kathikon.Storage do
 
     * `{:ok, job}` - the job.
     * `{:error, :not_found}` - no such job.
+    * `{:error, :undecodable}` - `Kathikon.Storage.Ecto` only: the stored job names an
+      atom this node does not have, for example a worker module from another release.
+      See "Jobs this node cannot read" in `Kathikon.Storage.Ecto`.
 
   ## Examples
 
@@ -2931,6 +3065,66 @@ defmodule Kathikon.Storage do
   def prunable_jobs(cutoff), do: backend_module().prunable_jobs(cutoff)
 
   @doc """
+  Deletes up to `limit` prunable jobs, oldest first. Calls `c:prune/2`.
+
+  When the backend omits the callback, it lists the prunable jobs with
+  `c:prunable_jobs/1` and deletes the oldest `limit` of them one at a time with
+  `c:delete/1`.
+
+  ## Arguments
+
+    * `cutoff` - jobs finished at or before this time (`DateTime`) are deleted.
+    * `limit` - the most jobs to delete, a positive integer.
+
+  ## Returns
+
+  `{count, pruned}`, with one `t:pruned_job/0` per deleted job.
+
+  ## Examples
+
+      iex> job = Kathikon.Job.build(MyApp.EmailWorker, %{}, [])
+      iex> {:ok, _} = Kathikon.Storage.insert(job)
+      iex> {:ok, _} = Kathikon.Storage.cancel_job(job.id, :user_request, %{})
+      iex> future = DateTime.add(DateTime.utc_now(), 60, :second)
+      iex> {1, [pruned]} = Kathikon.Storage.prune(future, 10)
+      iex> {pruned.id == job.id, pruned.state}
+      {true, :cancelled}
+      iex> Kathikon.Storage.fetch(job.id)
+      {:error, :not_found}
+  """
+  @spec prune(DateTime.t(), pos_integer()) :: {non_neg_integer(), [pruned_job()]}
+  def prune(cutoff, limit) when is_integer(limit) and limit > 0 do
+    if exports?(:prune, 2),
+      do: backend_module().prune(cutoff, limit),
+      else: prune_with(backend_module(), cutoff, limit)
+  end
+
+  @doc false
+  # Prunes through `prunable_jobs/1` and `delete/1` of `module`. Used for backends
+  # and pruner `:storage` modules without `c:prune/2`.
+  @spec prune_with(module(), DateTime.t(), pos_integer()) :: {non_neg_integer(), [pruned_job()]}
+  def prune_with(module, cutoff, limit) do
+    pruned =
+      cutoff
+      |> module.prunable_jobs()
+      |> Enum.sort_by(&finished_at_usec/1)
+      |> Enum.take(limit)
+      |> Enum.map(fn job ->
+        module.delete(job.id)
+        %{id: job.id, queue: job.queue, state: job.state}
+      end)
+
+    {length(pruned), pruned}
+  end
+
+  defp finished_at_usec(job) do
+    case job.completed_at || job.discarded_at || job.cancelled_at || job.inserted_at do
+      %DateTime{} = at -> DateTime.to_unix(at, :microsecond)
+      _ -> 0
+    end
+  end
+
+  @doc """
   Removes a job with its history and uniqueness record. Calls `c:delete/1`.
 
   ## Arguments
@@ -3260,6 +3454,61 @@ defmodule Kathikon.Storage do
   """
   @spec list_schedules() :: [schedule()]
   def list_schedules, do: backend_module().list_schedules()
+
+  @doc """
+  Runs a function on a schedule while holding a write lock on it. Calls
+  `c:lock_schedule/2`.
+
+  When the backend omits the callback, it fetches the schedule, calls `fun` and
+  writes the schedule `fun` returns, with no lock and no rollback: an
+  `{:error, reason}` from `fun` then leaves whatever `fun` already wrote. That is
+  safe only when one node runs the cron tick.
+
+  ## Arguments
+
+    * `id` - the schedule id.
+    * `fun` - a `t:schedule_fun/0`.
+
+  ## Returns
+
+    * `{:ok, result}` - `fun` returned `{:write, _, result}` or `{:ok, result}`.
+    * `{:error, :not_found}` - no such schedule.
+    * `{:error, reason}` - `fun` returned `{:error, reason}`, or storage failed.
+
+  ## Examples
+
+      iex> {:ok, _} = Kathikon.Storage.write_schedule(%{id: "nightly", cron: "0 3 * * *"})
+      iex> Kathikon.Storage.lock_schedule("nightly", fn schedule ->
+      ...>   {:write, %{schedule | cron: "0 4 * * *"}, :moved}
+      ...> end)
+      {:ok, :moved}
+      iex> {:ok, stored} = Kathikon.Storage.fetch_schedule("nightly")
+      iex> stored.cron
+      "0 4 * * *"
+      iex> Kathikon.Storage.lock_schedule("nightly", fn _schedule -> {:error, :skipped} end)
+      {:error, :skipped}
+      iex> Kathikon.Storage.lock_schedule("missing", fn _schedule -> {:ok, :never} end)
+      {:error, :not_found}
+  """
+  @spec lock_schedule(String.t(), schedule_fun()) :: {:ok, term()} | {:error, term()}
+  def lock_schedule(id, fun) when is_function(fun, 1) do
+    if exports?(:lock_schedule, 2),
+      do: backend_module().lock_schedule(id, fun),
+      else: lock_schedule_fallback(id, fun)
+  end
+
+  defp lock_schedule_fallback(id, fun) do
+    with {:ok, schedule} <- fetch_schedule(id) do
+      apply_schedule_fun_unlocked(fun.(schedule))
+    end
+  end
+
+  defp apply_schedule_fun_unlocked({:write, updated, result}) do
+    with {:ok, _} <- write_schedule(updated), do: {:ok, result}
+  end
+
+  defp apply_schedule_fun_unlocked({:ok, result}), do: {:ok, result}
+  defp apply_schedule_fun_unlocked({:error, reason}), do: {:error, reason}
 
   # -- private -------------------------------------------------------------------------
 

@@ -28,6 +28,10 @@ defmodule Kathikon.Scheduler.Promoter do
   Scheduling latency is up to `scheduler_interval` plus the dispatcher poll
   interval.
 
+  When storage cannot be reached, the tick logs a warning, emits
+  `[:kathikon, :storage, :error]` and waits twice as long before the next tick,
+  up to 30 seconds, until a tick succeeds.
+
   ## Start options
 
   The runtime starts the promoter with no options. Tests and embedded setups
@@ -42,7 +46,7 @@ defmodule Kathikon.Scheduler.Promoter do
 
   use GenServer
 
-  alias Kathikon.{Storage, Telemetry}
+  alias Kathikon.{Storage, StorageGuard, Telemetry}
 
   @tick :tick
 
@@ -58,19 +62,27 @@ defmodule Kathikon.Scheduler.Promoter do
     interval = Keyword.get(opts, :interval, Kathikon.Config.scheduler_interval())
     storage = Keyword.get(opts, :storage, Storage)
     schedule_tick(interval)
-    {:ok, %{interval: interval, storage: storage}}
+    {:ok, %{interval: interval, storage: storage, failures: 0}}
   end
 
   @impl true
   def handle_info(@tick, state) do
     now = DateTime.utc_now()
-    promoted = state.storage.promote_scheduled(now)
 
-    if promoted > 0 do
-      Telemetry.event([:scheduler, :tick], %{promoted: promoted}, %{})
-    end
+    state =
+      case StorageGuard.run(:promote, fn -> state.storage.promote_scheduled(now) end) do
+        {:error, {:storage_unavailable, _}} ->
+          %{state | failures: state.failures + 1}
 
-    schedule_tick(state.interval)
+        promoted ->
+          if promoted > 0 do
+            Telemetry.event([:scheduler, :tick], %{promoted: promoted}, %{})
+          end
+
+          %{state | failures: 0}
+      end
+
+    schedule_tick(StorageGuard.next_interval(state.interval, state.failures))
     {:noreply, state}
   end
 

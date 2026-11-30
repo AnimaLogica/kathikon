@@ -31,7 +31,7 @@ if Code.ensure_loaded?(Ecto.Repo) do
   defmodule Kathikon.Test.EctoSupport do
     @moduledoc false
 
-    @tables ~w(kathikon_schedules kathikon_batches kathikon_history kathikon_jobs kathikon_locks schema_migrations)
+    @tables ~w(kathikon_schedules kathikon_batches kathikon_history kathikon_jobs kathikon_locks kathikon_meta schema_migrations)
 
     @doc "The adapter the suite runs against: `:postgres`, `:mysql` or `:sqlite`."
     @spec adapter() :: :postgres | :mysql | :sqlite

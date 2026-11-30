@@ -375,6 +375,64 @@ defmodule Kathikon.StorageContract do
 
       # -- listing ----------------------------------------------------------
 
+      describe "prune" do
+        defp finished!(n) do
+          for _ <- 1..n do
+            job = insert!()
+            {:ok, _} = Storage.cancel_job(job.id, :test, %{})
+            job.id
+          end
+        end
+
+        test "deletes at most the limit, oldest first, with history" do
+          ids = finished!(5)
+          kept = insert!()
+          future = DateTime.add(DateTime.utc_now(), 60, :second)
+
+          assert {3, pruned} = Storage.prune(future, 3)
+          assert Enum.map(pruned, & &1.id) |> Enum.sort() == Enum.sort(Enum.take(ids, 3))
+          assert Enum.all?(pruned, &(&1.state == :cancelled and &1.queue == :default))
+
+          for id <- Enum.take(ids, 3) do
+            assert {:error, :not_found} = Storage.fetch(id)
+            assert {:ok, []} = Storage.list_history(id)
+          end
+
+          assert {2, _} = Storage.prune(future, 3)
+          assert {0, []} = Storage.prune(future, 3)
+          assert {:ok, %{state: :available}} = Storage.fetch(kept.id)
+        end
+
+        test "leaves jobs finished after the cutoff" do
+          finished!(2)
+          assert {0, []} = Storage.prune(DateTime.add(DateTime.utc_now(), -60, :second), 10)
+        end
+
+        test "two pruners at once delete each job once" do
+          ids = finished!(30)
+          future = DateTime.add(DateTime.utc_now(), 60, :second)
+          backend = @backend
+
+          counts =
+            1..2
+            |> Enum.map(fn _ ->
+              Task.async(fn ->
+                Storage.set_test_backend!(backend)
+
+                Stream.repeatedly(fn -> Storage.prune(future, 4) end)
+                |> Enum.reduce_while(0, fn
+                  {0, []}, total -> {:halt, total}
+                  {count, _}, total -> {:cont, total + count}
+                end)
+              end)
+            end)
+            |> Enum.map(&Task.await(&1, 30_000))
+
+          assert Enum.sum(counts) == length(ids)
+          assert Enum.all?(ids, &match?({:error, :not_found}, Storage.fetch(&1)))
+        end
+      end
+
       describe "listing" do
         test "list_jobs filters by queue and state" do
           a = insert!(queue: :default)
@@ -748,6 +806,141 @@ defmodule Kathikon.StorageContract do
           assert :ok = Storage.delete_schedule("nightly")
           assert {:error, :not_found} = Storage.fetch_schedule("nightly")
           assert Storage.list_schedules() == []
+        end
+      end
+
+      describe "lock_schedule" do
+        defp schedule!(attrs \\ []) do
+          schedule =
+            Map.merge(
+              %{
+                id: "s-#{System.unique_integer([:positive])}",
+                worker: SuccessWorker,
+                args: %{},
+                cron: "* * * * *",
+                queue: :default,
+                opts: [],
+                inserted_at: DateTime.utc_now(),
+                last_fired_at: nil
+              },
+              Map.new(attrs)
+            )
+
+          {:ok, _} = Storage.write_schedule(schedule)
+          schedule
+        end
+
+        defp default_jobs do
+          {:ok, jobs} = Storage.list_jobs(queue: :default)
+          jobs
+        end
+
+        # Runs `fun` in two processes released at the same moment. The backend
+        # override is per process, so each task sets it.
+        defp race(fun) do
+          parent = self()
+
+          tasks =
+            for n <- 1..2 do
+              Task.async(fn ->
+                Storage.set_test_backend!(@backend)
+                send(parent, {:ready, self()})
+                receive do: (:go -> fun.(n))
+              end)
+            end
+
+          pids = for _ <- 1..2, do: receive(do: ({:ready, pid} -> pid))
+          Enum.each(pids, &send(&1, :go))
+          Enum.map(tasks, &Task.await(&1, 30_000))
+        end
+
+        test "writes, commits, rolls back and reports a missing schedule" do
+          schedule = schedule!()
+
+          assert {:ok, :moved} =
+                   Storage.lock_schedule(schedule.id, fn s ->
+                     {:write, %{s | cron: "0 4 * * *"}, :moved}
+                   end)
+
+          assert {:ok, %{cron: "0 4 * * *"}} = Storage.fetch_schedule(schedule.id)
+          assert {:ok, :kept} = Storage.lock_schedule(schedule.id, fn _ -> {:ok, :kept} end)
+          assert {:error, :nope} = Storage.lock_schedule(schedule.id, fn _ -> {:error, :nope} end)
+          assert {:error, :not_found} = Storage.lock_schedule("missing", fn _ -> {:ok, :x} end)
+        end
+
+        test "an error rolls back a job the function inserted" do
+          schedule = schedule!()
+
+          assert {:error, :boom} =
+                   Storage.lock_schedule(schedule.id, fn s ->
+                     {:ok, _job} = Kathikon.insert(SuccessWorker, %{"rolled" => "back"})
+                     _ = s
+                     {:error, :boom}
+                   end)
+
+          assert default_jobs() == []
+        end
+
+        test "two cron ticks at the same moment fire a run once" do
+          for _trial <- 1..20 do
+            :ok = @backend.clear_jobs!()
+            _schedule = schedule!()
+            now = DateTime.utc_now()
+
+            fired = race(fn _n -> Kathikon.Scheduler.BuiltIn.fire_due_schedules(now) end)
+
+            assert Enum.sort(fired) == [0, 1]
+            assert length(default_jobs()) == 1
+          end
+        end
+
+        test "two nodes whose clocks differ within the minute fire a run once" do
+          minute = DateTime.utc_now() |> Map.merge(%{second: 0, microsecond: {0, 6}})
+
+          for _trial <- 1..10 do
+            :ok = @backend.clear_jobs!()
+            _schedule = schedule!()
+
+            fired =
+              race(fn n ->
+                now = DateTime.add(minute, n * 400, :millisecond)
+                Kathikon.Scheduler.BuiltIn.fire_due_schedules(now)
+              end)
+
+            assert Enum.sort(fired) == [0, 1]
+            assert length(default_jobs()) == 1
+          end
+        end
+
+        test "a failed insert leaves the run due" do
+          schedule = schedule!(opts: [schedule_at: :not_a_time])
+
+          assert Kathikon.Scheduler.BuiltIn.fire_due_schedules(DateTime.utc_now()) == 0
+          assert {:ok, %{last_fired_at: nil}} = Storage.fetch_schedule(schedule.id)
+          assert default_jobs() == []
+        end
+
+        test "an update waits for a run that holds the lock and keeps its last_fired_at" do
+          schedule = schedule!()
+          fired_at = DateTime.utc_now()
+
+          {:ok, update} =
+            Storage.lock_schedule(schedule.id, fn s ->
+              update =
+                Task.async(fn ->
+                  Storage.set_test_backend!(@backend)
+                  Kathikon.Scheduler.BuiltIn.update_schedule(s.id, queue: :priority)
+                end)
+
+              # The update cannot finish while this transaction holds the lock.
+              assert Task.yield(update, 200) == nil
+              {:write, %{s | last_fired_at: fired_at}, update}
+            end)
+
+          assert {:ok, _} = Task.await(update, 30_000)
+          assert {:ok, stored} = Storage.fetch_schedule(schedule.id)
+          assert stored.queue == :priority
+          assert DateTime.compare(stored.last_fired_at, fired_at) == :eq
         end
       end
     end
