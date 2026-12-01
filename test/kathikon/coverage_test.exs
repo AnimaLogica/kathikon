@@ -150,6 +150,13 @@ defmodule Kathikon.CoverageTest do
   end
 
   describe "Storage.Mnesia lifecycle edges" do
+    setup do
+      # A live dispatcher would claim the :available fixtures on a slower backend.
+      Kathikon.pause_queue(:default)
+      on_exit(fn -> Kathikon.resume_queue(:default) end)
+      :ok
+    end
+
     test "insert_job accepts map payloads and update succeeds" do
       job_map = %{
         id: "map-job",
@@ -614,6 +621,12 @@ defmodule Kathikon.CoverageTest do
   end
 
   describe "Job helpers" do
+    setup do
+      Kathikon.pause_queue(:default)
+      on_exit(fn -> Kathikon.resume_queue(:default) end)
+      :ok
+    end
+
     test "to_map, history, normalize, and immediate schedule_at" do
       job =
         Job.build(Kathikon.Workers.SuccessWorker, %{},
