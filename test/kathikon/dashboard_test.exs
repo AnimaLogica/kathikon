@@ -585,6 +585,7 @@ defmodule Mix.Tasks.Kathikon.OpsTest do
   test "summary, jobs, and show print local queue data" do
     job = insert_ops_job(:completed)
     :ok = Dashboard.pause_queue(:default)
+    on_exit(fn -> Kathikon.resume_queue(:default) end)
 
     summary =
       capture_io(fn ->
