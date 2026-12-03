@@ -57,18 +57,18 @@ defmodule Kathikon.StorageOutageTest do
     queue_pid = Process.whereis(Kathikon.Queue)
 
     is_pid(queue_pid) and queue_pid != old_queue_sup and
-      Enum.all?(configured, fn name ->
-        case Registry.lookup(Kathikon.Registry, {:dispatcher, name}) do
-          [{pid, _}] ->
-            Enum.any?(DynamicSupervisor.which_children(Kathikon.Queue), fn
-              {_, ^pid, _, _} -> true
-              _ -> false
-            end)
+      Enum.all?(configured, &dispatcher_child_of_queue?/1)
+  end
 
-          _ ->
-            false
-        end
-      end)
+  defp dispatcher_child_of_queue?(name) do
+    case Registry.lookup(Kathikon.Registry, {:dispatcher, name}) do
+      [{pid, _}] ->
+        children = DynamicSupervisor.which_children(Kathikon.Queue)
+        Enum.any?(children, &match?({_, ^pid, _, _}, &1))
+
+      _ ->
+        false
+    end
   end
 
   defp wait_until(fun, timeout \\ 2_000) do
