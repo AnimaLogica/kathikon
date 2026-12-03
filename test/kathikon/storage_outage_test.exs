@@ -200,10 +200,11 @@ defmodule Kathikon.StorageOutageTest do
       assert_receive {:telemetry, [:kathikon, :storage, :error], _, %{operation: :job_result}},
                      1_000
 
-      refute_received {:telemetry, [:kathikon, :job, :completed], _, _}
-      assert_receive {:written, id}, 1_000
-      assert id == work.id
-      assert_receive {:telemetry, [:kathikon, :job, :completed], _, %{job_id: ^id}}, 1_000
+      # Other queues may still complete jobs; only this job must stay unfinished.
+      job_id = work.id
+      refute_received {:telemetry, [:kathikon, :job, :completed], _, %{job_id: ^job_id}}
+      assert_receive {:written, ^job_id}, 1_000
+      assert_receive {:telemetry, [:kathikon, :job, :completed], _, %{job_id: ^job_id}}, 1_000
     end
 
     test "a claim that cannot reach storage does not crash the dispatcher", %{
