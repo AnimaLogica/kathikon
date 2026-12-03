@@ -53,6 +53,24 @@ defmodule Kathikon.StorageOutageTest do
     Registry.select(Kathikon.Registry, [{{{:dispatcher, :"$1"}, :_, :_}, [], [:"$1"]}])
   end
 
+  defp configured_dispatchers_restarted?(old_queue_sup, configured) do
+    queue_pid = Process.whereis(Kathikon.Queue)
+
+    is_pid(queue_pid) and queue_pid != old_queue_sup and
+      Enum.all?(configured, fn name ->
+        case Registry.lookup(Kathikon.Registry, {:dispatcher, name}) do
+          [{pid, _}] ->
+            Enum.any?(DynamicSupervisor.which_children(Kathikon.Queue), fn
+              {_, ^pid, _, _} -> true
+              _ -> false
+            end)
+
+          _ ->
+            false
+        end
+      end)
+  end
+
   defp wait_until(fun, timeout \\ 2_000) do
     await(fun, System.monotonic_time(:millisecond) + timeout)
   end
@@ -163,9 +181,10 @@ defmodule Kathikon.StorageOutageTest do
       on_exit(fn ->
         if Process.alive?(dispatcher) do
           try do
-            GenServer.stop(dispatcher)
+            GenServer.stop(dispatcher, :normal, 1_000)
           catch
-            :exit, _ -> :ok
+            :exit, _ ->
+              Process.exit(dispatcher, :kill)
           end
         end
       end)
@@ -236,10 +255,16 @@ defmodule Kathikon.StorageOutageTest do
       Process.exit(old_queue_sup, :kill)
       assert_receive {:DOWN, ^ref, :process, _, :killed}
 
-      wait_until(fn ->
-        pid = Process.whereis(Kathikon.Queue)
-        is_pid(pid) and pid != old_queue_sup and Enum.sort(dispatchers()) == configured
-      end)
+      # Other tests may leave a dispatcher registered outside Kathikon.Queue.
+      # The property under test is that every configured queue has a dispatcher
+      # that is a child of the new supervisor, not that the registry is empty
+      # of anything else. Allow longer than the default: on a busy MySQL runner
+      # the pool is reconnecting after the killed dispatchers drop their
+      # checkouts, and the restart can take more than two seconds.
+      wait_until(
+        fn -> configured_dispatchers_restarted?(old_queue_sup, configured) end,
+        10_000
+      )
 
       assert QueueControl.paused?(queue)
     end
