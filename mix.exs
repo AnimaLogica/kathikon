@@ -99,7 +99,7 @@ defmodule Kathikon.MixProject do
     [
       main: "readme",
       source_ref: "v#{@version}",
-      source_url: "https://github.com/AnimaLogica/kathikon/blob/main",
+      source_url: "https://github.com/AnimaLogica/kathikon",
       extras: extras(),
       assets: %{"docs/screenshots" => "screenshots"},
       groups_for_modules: [
