@@ -13,6 +13,8 @@ defmodule Kathikon.UniquenessTest do
   setup do
     TestSupport.ensure_runtime!()
     Kathikon.pause_queue(:default)
+    # A paused queue outlives this module unless it is resumed here.
+    on_exit(fn -> Kathikon.resume_queue(:default) end)
     Storage.clear_jobs!()
 
     previous = Application.fetch_env(:kathikon, :retention_period)
