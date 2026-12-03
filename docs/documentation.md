@@ -38,8 +38,8 @@ Earlier releases: v0.5.0 job uniqueness, v0.3.0 the LiveDashboard page (`Kathiko
 | Document | Contents |
 |----------|----------|
 | [Module reference](reference/modules.md) | Which module to use for which task |
-| [Interactive demo](../livebooks/kathikon_demo.livemd) | Livebook walkthrough |
-| [LiveDashboard livebook](../livebooks/live_dashboard.livemd) | The control panel and the LiveDashboard page |
+| [Interactive demo](https://hexdocs.pm/kathikon/kathikon_demo.html) | Livebook walkthrough ([source](../livebooks/kathikon_demo.livemd)) |
+| [LiveDashboard livebook](https://hexdocs.pm/kathikon/live_dashboard.html) | The control panel and the LiveDashboard page ([source](../livebooks/live_dashboard.livemd)) |
 
 ## Examples
 

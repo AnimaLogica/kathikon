@@ -92,7 +92,7 @@ Kathikon stores jobs in **Mnesia** by default and runs them on **OTP** superviso
 - Pause, resume, cancel, filter, search, retry, and paginated job lists
 - Phoenix setup guide, Playground demo, and Livebook
 
-![Kathikon LiveDashboard](docs/screenshots/dashboard-screenshot.png)
+![Kathikon LiveDashboard](https://raw.githubusercontent.com/AnimaLogica/kathikon/main/docs/screenshots/dashboard-screenshot.png)
 
 **v0.2.1 - Operations tooling**
 
@@ -308,7 +308,7 @@ open doc/index.html
 - [Deploying](docs/guides/deploying.md) - Mnesia directory, node names, backups
 - [Module reference](docs/reference/modules.md)
 - [Configuration](docs/guides/configuration.md)
-- [Interactive demo (Livebook)](livebooks/kathikon_demo.livemd)
+- [Interactive demo (Livebook)](https://hexdocs.pm/kathikon/kathikon_demo.html)
 
 ## License
 

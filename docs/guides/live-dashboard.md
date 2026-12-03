@@ -4,7 +4,7 @@
 
 The page module is compiled only when `phoenix_live_dashboard` is available. Without that dependency, the rest of Kathikon is unchanged.
 
-![Kathikon tab in Phoenix LiveDashboard](screenshots/dashboard-screenshot.png)
+![Kathikon tab in Phoenix LiveDashboard](https://raw.githubusercontent.com/AnimaLogica/kathikon/main/docs/screenshots/dashboard-screenshot.png)
 
 ## 1. Add the dependency
 
@@ -65,4 +65,4 @@ Open `/dashboard/kathikon`.
 
 ## Without a Phoenix app
 
-`iex examples/live_dashboard_ops.exs` or [livebooks/live_dashboard.livemd](../../livebooks/live_dashboard.livemd) boots the same page through Phoenix Playground at <http://localhost:4000/dashboard/kathikon>.
+`iex examples/live_dashboard_ops.exs` or the [LiveDashboard livebook](https://hexdocs.pm/kathikon/live_dashboard.html) boots the same page through Phoenix Playground at <http://localhost:4000/dashboard/kathikon>.
